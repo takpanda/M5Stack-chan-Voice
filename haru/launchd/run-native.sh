@@ -11,7 +11,7 @@ CONF="${HARU_ENV_FILE:-$HOME/.config/haru/haru.env}"
 # 手動起動分を止めてから切り替える手順は README）。使用者がいない古いソケットだけ消す
 if [ -S "$HARU_NATIVE_SOCKET" ]; then
   if lsof -U 2>/dev/null | grep -qF "$HARU_NATIVE_SOCKET"; then
-    echo "native ソケット $HARU_NATIVE_SOCKET は別プロセスが使用中のため起動しません" >&2
+    echo "native ソケット ${HARU_NATIVE_SOCKET} は別プロセスが使用中のため起動しません" >&2
     exit 1
   fi
   rm -f "$HARU_NATIVE_SOCKET"

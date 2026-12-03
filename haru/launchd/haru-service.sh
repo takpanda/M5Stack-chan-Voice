@@ -10,11 +10,16 @@ DOMAIN="gui/$(id -u)"
 START_ORDER="com.haru.native com.haru.relay"
 STOP_ORDER="com.haru.relay com.haru.native"
 
+# パスを plist の文字列値（XML）かつ sed の置換文字列として安全にする（& < > \ | を処理）
+sub_esc() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/[\\|&]/\\&/g'
+}
+
 # plist を現在の設定（ログ先など）で生成する。install / start / restart のたびに作り直し、設定と実体を揃える
 gen_plist() {
   local label="$1" script="$2"
   mkdir -p "$AGENTS" "$LOG_DIR"
-  sed -e "s|__SCRIPT__|$DIR/$script|g" -e "s|__LOG_DIR__|$LOG_DIR|g" -e "s|__HOME__|$HOME|g" \
+  sed -e "s|__SCRIPT__|$(sub_esc "$DIR/$script")|g" -e "s|__LOG_DIR__|$(sub_esc "$LOG_DIR")|g" -e "s|__HOME__|$(sub_esc "$HOME")|g" \
     "$DIR/$label.plist.template" > "$AGENTS/$label.plist"
   plutil -lint "$AGENTS/$label.plist" >/dev/null
 }
@@ -44,7 +49,7 @@ load_all() {
 case "${1:-}" in
   install)
     mkdir -p "$LOG_DIR" "$(dirname "$CONF")"
-    [ -f "$CONF" ] || { cp "$DIR/haru.env.example" "$CONF"; echo "設定ファイルを作成: $CONF（必要なら編集）"; }
+    [ -f "$CONF" ] || { cp "$DIR/haru.env.example" "$CONF"; echo "設定ファイルを作成: ${CONF}（必要なら編集）"; }
     gen_all
     unload_all
     load_all

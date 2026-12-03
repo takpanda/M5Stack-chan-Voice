@@ -18,7 +18,7 @@ for _ in $(seq 1 300); do
   sleep 1
 done
 if [ ! -S "$HARU_NATIVE_SOCKET" ]; then
-  echo "native のソケット $HARU_NATIVE_SOCKET が300秒待ってもできません。再試行します" >&2
+  echo "native のソケット ${HARU_NATIVE_SOCKET} が300秒待ってもできません。再試行します" >&2
   exit 1
 fi
 # LANアドレスが付く前だとbindに失敗するため、付くまで最大120秒待つ

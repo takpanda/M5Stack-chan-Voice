@@ -1,0 +1,81 @@
+# Haru-4B × CoreS3-Lite 全二重音声（BEE-656 / Stage 3 最小実装）
+
+CoreS3-Lite のマイク音声を Mac mini 上の Haru-4B (MLX) に届け、Haru の応答音声を CoreS3-Lite のスピーカーで再生する検証用の最小構成。
+プロトコルは [`docs/haru-lan-audio-protocol.md`](../docs/haru-lan-audio-protocol.md)（v0.5）。既存の STT→LLM→TTS 構成（Arduino 版 `cores3lite` 環境）は変更していない。
+
+```
+CoreS3-Lite ──ws://192.168.1.102:7900/audio (24kHz s16le, 800サンプル/チャンク)──▶ relay.py ──Unixソケット(48kHz f32)──▶ haru_mlx.native (Haru-4B)
+```
+
+| 場所 | 内容 |
+|---|---|
+| `relay/relay.py` | Mac側の中継。WebSocketサーバー（標準ライブラリ実装）。`haru_mlx.native` のUnixソケットに接続し、24kHz s16 ⇔ 48kHz f32 を変換して中継する（`DuplexSession` を直接使わず、BEE-654 で起動済みの native サーバーを流用） |
+| `relay/test_relay.py` | 中継のテスト（偽のnative/端末で一連の流れ・欠落補填・resync・busy・不一致を確認） |
+| `firmware/` | 端末ファーム（PlatformIO env `cores3lite_haru`）。旧I2S API(`driver/i2s.h`)で TX/RX を同一ポートで同時に動かす。M5.Mic/M5.Speaker は使わない |
+
+## 実装範囲と未実装
+
+- 実装: 24kHz、モード `full`（全二重）/ `mute`（Haru発話中は端末が上りをゼロにする。エコー対策C）、ジッタバッファ（再生開始 = 最初の上りサンプル + `jitter_ms`、アンダーラン後は途中フレームを読み捨て、次の完全なフレームの FRAME_END から `jitter_ms/2` 後に再開）、MIC欠落補填（200ms以下）、有効MIC無入力1秒・古さ500ms超・古さ200ms超が2秒継続（古さは直近10秒の最小を基準）・欠落200ms超で `resync`、端末起点の `stalled`、1端末のみ（`busy`）、ハートビートによる切断検知と自動再接続（2秒間隔）
+- 未実装（Stage 4 以降）: 16kHz フォールバック、`ptt` 半二重、端末側AEC、追いつきモード、`ping/pong` JSON（WebSocket の ping/pong で代替）
+
+## 起動手順（Mac mini .102）
+
+1. Haru の native サーバーを起動（既に起動していればそのまま。**接続クライアントは1つだけ**なので、Haru.app やブラウザ版が接続中だと中継は `prefill_failed`/切断になる）:
+   ```bash
+   nohup ~/Haru/haru_mlx/.venv/bin/python -m haru_mlx.native --language ja \
+     --model higurashi-ai/Haru-4B --quantize none --socket /tmp/haru.sock > /tmp/haru-native.log 2>&1 &
+   ```
+   ※ 102では BEE-654 起動分が `$TMPDIR/haru.sock`（`/var/folders/.../T/haru.sock`）にある。`--native-socket` をそれに合わせる。
+2. 中継を起動（Haruのvenvにはnumpyがある。追加インストール不要）。**基本コマンド**:
+   ```bash
+   cd ~/apps/m5stack-chan-voice/tools/haru-relay
+   nohup ~/Haru/haru_mlx/.venv/bin/python relay.py --host 192.168.1.102 --port 7900 \
+     --native-socket /tmp/haru.sock > ~/apps/m5stack-chan-voice/logs/haru-relay.log 2>&1 &
+   echo $! > ~/apps/m5stack-chan-voice/logs/relay.pid
+   ```
+   **既定は `mute`**（Haru発話中は端末が上りをゼロにする。エコーループ回避。応答中の割り込みは不可）。端末が `mute` に対応しなければ `proto_mismatch` で拒否する。**任意オプション**（基本コマンドに足す）: `--mode full`（全二重。**検証用に明示指定**。エコー対策がないため、Haruが自分の声に反応して話し続けるループになる。BEE-658 で対策予定）、`--record-dir DIR`（mic/spk WAV と `*-trace.csv` を保存）、`--record-max-mb N`（録音の上限。既定64MB/セッション。超えたら録音だけ止まる）。
+   - 停止: `kill $(cat ~/apps/m5stack-chan-voice/logs/relay.pid)`。録音を止めるだけなら `--record-dir` なしで再起動。録音は音声が残るので、検証後に `DIR` を削除する。
+   - `--host` は実験用LANアドレスにバインドする（`0.0.0.0` は使わない）。認証・TLSなしの平文 `ws://` で、**信頼できる実験用LAN内に限る**（プロトコル§9。ルーターでポート7900を外部公開しない。共有LAN・ゲストWi-Fiでは使わない）。
+   - 中継の期限: 端末/nativeへの書き込みが3秒詰まる、または受信キューが256チャンク（約8.5秒）を超えると、そのセッションを切って枠を解放する。`hello` 10秒、`start` 30秒、プリフィル120秒、有効なMICチャンクが1秒届かなければ `resync`（ping/stats では延長しない）。端末が切れる・タイムアウトすると唯一のセッション枠は解放され、次の端末が接続できる。
+3. 端末の電源を入れる（またはタッチで再接続）。画面に `preparing...`（プリフィル）→ `listening` と出れば会話開始。起動順は不問（端末は2秒間隔で再接続する）。
+
+再起動後の再現手順: 102 の再起動後は 1→2 を実行（自動起動は未設定）。端末は電源投入のみ（Wi-Fi情報は既存ファームのWiFiManagerと同じNVSに保存済み）。2026-12-03 に 102 が再起動した後、この手順で再接続できることを確認した。
+
+## ビルドと焼き込み（標準手順）
+
+- 端末ファームは Arduino 版と同じ PlatformIO 設定（platform `espressif32@7.0.1`、ライブラリは102の `cores3lite` で解決済みのバージョンに固定、`flash_mode = dio`）。
+- 設定は `firmware/platformio.ini` の `-DHARU_RELAY_HOST/PORT`（中継のアドレス）、`-DHARU_SPK_GAIN_PCT`（再生音量(%)。ソフトウェア減衰。現行35）、`-DHARU_SPK_VOL`（AW88298 reg0x0C。M5Unified既定 0x0064 のまま。下位バイトを変えても音量は下がらなかった）、`-DHARU_MIC_GAIN`（ES7210 reg0x43/0x44）。
+- 102上で（USB接続、`/dev/cu.usbmodem31201`）:
+  ```bash
+  cd ~/apps/m5stack-chan-voice/firmware_haru
+  ~/Library/Python/3.9/bin/pio run -e cores3lite_haru -t upload --upload-port /dev/cu.usbmodem31201
+  ```
+  この手順でビルド・書き込み・起動を確認済み（2026-12-03、`dio`）。`qio` で書くとブートループになる。
+- 102のディスク空きが足りない場合（検証中に一時 約200MBまで逼迫し、M5GFXのビルドが `No space left on device` で失敗した）は、別のMacでビルドして転送する:
+  ```bash
+  pio run -e cores3lite_haru            # 別Mac。生成物: .pio/build/cores3lite_haru/{bootloader,partitions,firmware}.bin
+  B=~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin   # 別Macの PlatformIO パッケージ内
+  scp .pio/build/cores3lite_haru/{bootloader,partitions,firmware}.bin $B 192.168.1.102:/tmp/
+  ssh 192.168.1.102 'python3 ~/.platformio/packages/tool-esptoolpy/esptool.py --chip esp32s3 --port /dev/cu.usbmodem31201 --baud 921600 write_flash -z --flash_mode dio --flash_freq 80m --flash_size 16MB 0x0 /tmp/bootloader.bin 0x8000 /tmp/partitions.bin 0xe000 /tmp/boot_app0.bin 0x10000 /tmp/firmware.bin'
+  ```
+- 既存の `cores3lite` 環境（`~/apps/m5stack-chan-voice/firmware/`）には変更を入れていない（`src/` と `platformio.ini` はバックアップ `firmware.bak-20261203/` と同一。変更後に `pio run -e cores3lite` が成功することを102で確認済み）。戻す場合は `firmware/` で `pio run -e cores3lite -t upload`。
+
+## 実機での確認手順（人間が行う）
+
+1. **応答が聞こえるか（mute）**: 中継を `--record-dir ~/apps/m5stack-chan-voice/haru-rec` で起動 → 端末に話しかける → 日本語の応答がスピーカーから聞こえるか。
+2. **応答中の発話の到達（full。BEE-658 のエコー対策後に再検証）**: 中継を `--mode full --record-dir ...` で起動し、(a) 応答中に何も話さない、(b) 応答中に既知の短い言葉（例「ストップ」）を話す、を各30秒以上行い、それぞれ別の trace を取る（セッションごとに `*-trace.csv`）。
+   ```bash
+   python3 ~/apps/m5stack-chan-voice/tools/haru-relay/analyze.py ~/apps/m5stack-chan-voice/haru-rec/<日時>-trace.csv
+   ```
+   `analyze.py` は（固定の `jitter_ms` を前提とした**推定**で）端末がHaruの出力サンプル s を再生している間（上りの idx ≒ s + jitter×24）に nativeへ渡した上り音声を集計する。ピーク・非飽和チャンク率は**スピーカーからの回り込みも含む診断用の指標**で、これだけでは人の発話の証拠にならない（エコーと発話者の声の分離は BEE-658）。飽和率が高い場合はハウリング。`mic_sent` 行の時刻・idx と `*-mic.wav` を突き合わせて確認できる。
+3. 端末のシリアル（115200）に `mic_peak / spk_peak / buf / ur(underrun) / or(overrun) / rssi / mic_rate / qdrop` が2秒ごとに出る（`mic_rate` が約24000でなければI2Sがオーバーフローしている）。
+
+### 検証で分かったこと（2026-12-03、`full`）
+- 全二重でスピーカーをそのまま鳴らすと、Haruの発話中に端末のマイクへ音が回り込む（`analyze.py`: Haru発話中のマイクピーク中央値 約10700、無音中 約40。約1.8kHzのハウリング）。`mic_peak` が32768に張り付き、Haru が自分の声に反応して発話し続ける。
+- マイクゲイン（`0x1B`→`0x14`）とスピーカー音量（`0x40`→`0x30`）を下げても回り込みは残った。エコー対策なしの `full` は割り込み検証に使えず、`mute`（Haru発話中は上りをゼロ）か端末側AECが必要。
+- I2S DMA が小さい（6×160）と、RXオーバーフローで実効レートが約23.7kHzに落ちた。8×400 にして約24.0kHzになった。
+
+### 実機結果（Takさん、2026-12-03）
+- `mute`: Haru-4B の日本語応答が CoreS3-Lite のスピーカーから聞こえた（「想像以上に自然な音声」）。ループなしで安定。ただし Haru 発話中は上りがゼロのため割り込みは不可（仕様）。
+- `full`: Haruが黙らないエコーループが発生（`mic voice sent to native during Haru speech` 2820件、`mic_peak` 飽和）。`full` で確認できたのは上りPCMが native に届くことまで。応答中の人の発話をエコーと区別して確認する作業・エコー対策は BEE-658 に引き継ぎ。
+- 音量: 当初の `HARU_SPK_VOL` 変更では下がらなかったため、`HARU_SPK_GAIN_PCT` で調整する（現行35。まだ大きければ下げる）。

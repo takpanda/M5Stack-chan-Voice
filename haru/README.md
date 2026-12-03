@@ -41,7 +41,42 @@ CoreS3-Lite ──ws://192.168.1.102:7900/audio (24kHz s16le, 800サンプル/�
    - 中継の期限: 端末/nativeへの書き込みが3秒詰まる、または受信キューが256チャンク（約8.5秒）を超えると、そのセッションを切って枠を解放する。`hello` 10秒、`start` 30秒、プリフィル120秒、有効なMICチャンクが1秒届かなければ `resync`（ping/stats では延長しない）。端末が切れる・タイムアウトすると唯一のセッション枠は解放され、次の端末が接続できる。
 3. 端末の電源を入れる（またはタッチで再接続）。画面に `preparing...`（プリフィル）→ `listening` と出れば会話開始。起動順は不問（端末は2秒間隔で再接続する）。
 
-再起動後の再現手順: 102 の再起動後は 1→2 を実行（自動起動は未設定）。端末は電源投入のみ（Wi-Fi情報は既存ファームのWiFiManagerと同じNVSに保存済み）。2026-12-03 に 102 が再起動した後、この手順で再接続できることを確認した。
+再起動後の再現手順: 常駐化（下記「常駐化（launchd）」）をインストール済みなら 102 の再起動後は何も不要。未インストールなら 1→2 を手動で実行。端末は電源投入のみ（Wi-Fi情報は既存ファームのWiFiManagerと同じNVSに保存済み）。2026-12-03 に 102 が再起動した後、この手順で再接続できることを確認した。
+
+## 常駐化（launchd・自動起動、BEE-661）
+
+native サーバーと中継を LaunchAgent（`com.haru.native` / `com.haru.relay`）として常駐させる。定義は `haru/launchd/`。`KeepAlive` で異常終了時に自動再起動（`ThrottleInterval` 10秒）。中継は native のソケットができるまで最大300秒待ってから起動し（起動順）、端末は2秒間隔で再接続する。
+
+### 前提（102で1回だけ）
+- LaunchAgent は**ユーザーのログイン後**に起動する。再起動後に人が操作しなくてよいよう、102 で **自動ログイン**（システム設定 > ユーザとグループ）を有効にする（FileVault有効だと自動ログインできない）。
+- Haru の venv は `~/Haru/haru_mlx/.venv`、リポジトリは任意の場所でよい（スクリプトは自身の位置から中継を探す）。
+
+### インストールと設定
+```bash
+cd <リポジトリ>/haru/launchd
+./haru-service.sh install      # ~/.config/haru/haru.env を作成（既存なら触らない）→ plist生成 → 登録・起動
+```
+設定は `~/.config/haru/haru.env`（雛形 `haru.env.example`、Git管理外）。`HARU_RELAY_MODE`（**既定 `mute`**。`full` への変更は実機での全二重確認の結論に従う）、`HARU_RELAY_EXTRA_ARGS`（`--no-aec`、`--reference-path ...` 等）、バインドアドレス、ポート、ログ先を変える。変更後は `./haru-service.sh restart`。参照音声は従来どおり `relay/relay.local.json` でも指定できる。常駐では `--record-dir` を付けない（音声が残る）。
+
+### 操作
+| 目的 | コマンド |
+|---|---|
+| 状態確認（プロセス・終了コード・7900 listen・ソケット） | `./haru-service.sh status` |
+| ログ確認 | `./haru-service.sh logs`（`~/Library/Logs/haru/native.log`, `relay.log`） |
+| 再起動（設定反映） | `./haru-service.sh restart` |
+| 一時停止（手動起動やHaru.app利用の前に） | `./haru-service.sh stop`（次回ログインでまた起動する） |
+| 常駐を無効化して手動起動に戻す | `./haru-service.sh uninstall` → 上の「起動手順」1→2 を使う |
+
+プロセスを `kill` しただけでは数秒で自動再起動する。止めるときは `stop` を使う。
+
+### Haru.app・ブラウザ版との競合ルール
+native サーバーは**同時に1クライアント**しか受け付けない。常駐中に Haru.app やブラウザ版を使うと、中継の接続が `prefill_failed`/切断になるか、逆にアプリ側が接続できない。
+- Haru.app / ブラウザ版を使う前に必ず `./haru-service.sh stop`、使い終わったら `./haru-service.sh start`（またはログアウト/再起動）。
+- 端末（CoreS3-Lite）を使うときは Haru.app / ブラウザ版を閉じる。
+- 既存の STT→LLM→TTS 系サービス（7997/7998/8000/11434 等）には触れない。ロールバック先として残す。
+
+### 確認結果の記録（BEE-661）
+- 作成環境のMacは `.101` で、`.102` の再起動試験はできていない（下記は未実施）。受入確認は 102 で: (1) `install` → (2) 102 を再起動し、操作なしで端末が `listening` になること (3) `pkill -f relay.py` 後に自動再起動し端末が再接続すること (4) 作業前後で `lsof -nP -iTCP -sTCP:LISTEN` を比較し既存ポートが変わらないこと。
 
 ## 参照音声を固定する（Mac側）
 

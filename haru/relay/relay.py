@@ -75,10 +75,11 @@ def s16_to_native(pcm: bytes) -> bytes:
     return np.repeat(x, 2).astype("<f4").tobytes()
 
 
-def native_to_s16(pcm: bytes) -> bytes:
-    """48kHz f32le -> 24kHz s16le（偶数番サンプルを採用。native側upsample_2xは偶数番が原音）。"""
+def native_to_s16(pcm: bytes, gain: float = 1.0) -> bytes:
+    """48kHz f32le -> 24kHz s16le（偶数番サンプルを採用。native側upsample_2xは偶数番が原音）。
+    gain：出力ゲイン係数（0超）。分割（AEC参照とCoreS3送信）前に掛けるので、両経路で同じPCMになる。"""
     x = np.frombuffer(pcm, dtype="<f4")[0::2]
-    return (np.clip(x, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    return (np.clip(x * gain, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
 
 def pack_audio(kind: int, flags: int, seq: int, sample_idx: int, pcm: bytes) -> bytes:
@@ -337,7 +338,8 @@ class Relay:
                  start_timeout: float = START_TIMEOUT_S, prefill_timeout: float = PREFILL_TIMEOUT_S,
                  mic_timeout: float = MIC_TIMEOUT_S, stale_sustain: float = STALE_SUSTAIN_S,
                  send_timeout: float = SEND_TIMEOUT_S, inbox_max: int = INBOX_MAX, aec: bool = True,
-                 aec_kwargs: dict[str, Any] | None = None, reference_path: str | None = None):
+                 aec_kwargs: dict[str, Any] | None = None, reference_path: str | None = None,
+                 output_gain: float = 1.0):
         self.aec, self.aec_kwargs = aec, aec_kwargs or {}
         self.send_timeout, self.inbox_max = send_timeout, inbox_max
         self.record_dir = Path(record_dir) if record_dir else None
@@ -345,6 +347,7 @@ class Relay:
         self.native_socket = native_socket
         self.language = language
         self.reference_path = reference_path
+        self.output_gain = output_gain
         self.mode = mode  # full=全二重 / mute=Haru発話中は端末が上りをミュート（エコー対策C）
         self.hello_timeout, self.start_timeout, self.prefill_timeout = hello_timeout, start_timeout, prefill_timeout
         self.mic_timeout, self.stale_sustain = mic_timeout, stale_sustain
@@ -542,7 +545,7 @@ class Relay:
                     raise WSClosed("native error")
                 elif kind == N_FRAME:
                     idx, step_ms = struct.unpack("<If", payload[:8])
-                    pcm = native_to_s16(payload[8:])
+                    pcm = native_to_s16(payload[8:], self.output_gain)
                     pk = peak_s16(pcm)
                     active = pk >= SPK_ACTIVE_PEAK
                     rec.audio("spk", pcm)
@@ -700,9 +703,31 @@ def resolve_reference(config: Path, cli_path: str | None = None) -> str | None:
     return str(path.resolve(strict=True))
 
 
+def resolve_output_gain(config: Path, cli_value: float | None = None) -> float:
+    """Resolve a trusted host output gain; client START values are never consulted.
+
+    Priority: CLI > relay.local.json's output_gain > 1.0 (unchanged).
+    """
+    value = cli_value
+    if value is None and config.exists():
+        with config.open(encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError("relay.local.json must contain a JSON object")
+        value = data.get("output_gain")
+    if value is None:
+        return 1.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("output_gain must be a number")
+    gain = float(value)
+    if not (0.0 < gain <= 1.0):
+        raise ValueError(f"output_gain must be in (0, 1], got {gain}")
+    return gain
+
+
 async def amain(args) -> None:
     relay = Relay(args.native_socket, args.language, args.mode, args.record_dir, args.record_max_mb,
-                  aec=not args.no_aec, reference_path=args.reference_path)
+                  aec=not args.no_aec, reference_path=args.reference_path, output_gain=args.output_gain)
     server = await asyncio.start_server(relay.handle, args.host, args.port)
     log.info("listening ws://%s:%d/audio (native %s)", args.host, args.port, args.native_socket)
     async with server:
@@ -721,11 +746,17 @@ def main() -> None:
                    help="既定 mute（Haru発話中は端末が上りをゼロにする。エコーループ回避）。full は検証用に明示指定（エコー対策なしでは自己発話ループになる）")
     p.add_argument("--no-aec", action="store_true", help="full で中継側エコー抑圧（aec.py）を使わない（抑圧前の比較用）")
     p.add_argument("--reference-path", help="Mac上の参照音声ファイル（絶対パス。未指定時はrelay.local.json）")
+    p.add_argument("--output-gain", type=float, default=None,
+                   help="出力ゲイン係数（0超〜1.0以下。1.0=そのまま、0.75で約-2.5dB。未指定時はrelay.local.json）")
     args = p.parse_args()
     try:
         args.reference_path = resolve_reference(Path(__file__).with_name("relay.local.json"), args.reference_path)
     except (OSError, ValueError) as error:
         p.error(f"invalid voice reference: {error}")
+    try:
+        args.output_gain = resolve_output_gain(Path(__file__).with_name("relay.local.json"), args.output_gain)
+    except (OSError, ValueError) as error:
+        p.error(f"invalid output gain: {error}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
     try:
         asyncio.run(amain(args))

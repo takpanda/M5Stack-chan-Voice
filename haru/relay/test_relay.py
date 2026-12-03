@@ -364,6 +364,23 @@ class StuckNative(FakeNative):
             w.close()
 
 
+class FloodNative(FakeNative):
+    """HELLO後に大量の下りフレームを送り続ける native（端末が読まないと中継の端末向け書き込みが詰まる）。"""
+
+    async def handle(self, r, w):
+        n = R.Native(r, w)
+        await n.send(R.N_ASSETS, b"{}")
+        await n.read()
+        await n.send(R.N_HELLO, b"{}")
+        try:
+            for i in range(3000):
+                await n.send(R.N_FRAME, struct.pack("<If", i, 50.0) + bytes(3200 * 2 * 4))
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            w.close()
+
+
 class Backpressure(Release):
     async def test_stuck_native_releases_slot(self):
         port = await self.boot(StuckNative, send_timeout=0.5, mic_timeout=30)
@@ -375,6 +392,55 @@ class Backpressure(Release):
                 await asyncio.sleep(0.01)
         await asyncio.sleep(1.5)
         c2 = await open_client(port)            # 枠が解放され、busy にならない
+        await c2.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        self.assertEqual(json.loads(await asyncio.wait_for(c2.recv(), 3))["t"], "config")
+
+    async def test_prefill_inbox_overflow_releases_slot_promptly(self):
+        """プリフィル中に受信キューが満杯になっても、期限(120秒相当)を待たずに枠が空く。"""
+        port = await self.boot(SlowNative, prefill_timeout=30, inbox_max=2)
+        c1 = await open_client(port)
+        await c1.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        await c1.recv()
+        await c1.send_json({"t": "start"})
+        await asyncio.sleep(0.2)
+        for i in range(50):                     # プリフィル中に大量のMICを送る
+            await c1.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * 800, bytes(1600)))
+        await asyncio.sleep(0.5)                # 30秒の期限より十分短い時間で解放されること
+        c2 = await open_client(port)
+        await c2.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        self.assertEqual(json.loads(await asyncio.wait_for(c2.recv(), 3))["t"], "config")
+
+    async def test_get_raises_when_dead_even_if_queue_full(self):
+        q = asyncio.Queue(1)
+        q.dead = asyncio.Event()
+        q.put_nowait("x")
+        q.dead.set()
+        self.assertEqual(await R.Relay._get(q), "x")      # 残りは読み出せる
+        with self.assertRaises(R.WSClosed):
+            await R.Relay._get(q)                          # 空になれば終了を伝える
+
+    async def test_native_write_timeout_releases_slot(self):
+        """受信キュー超過ではなく、native向け書き込みの期限だけで枠が空く（キューは十分大きい）。"""
+        port = await self.boot(StuckNative, send_timeout=0.5, mic_timeout=30, inbox_max=100000)
+        c1 = await self.full_session_ok(port)
+        for i in range(300):
+            await c1.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * 800, bytes(1600)))
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(1.5)
+        c2 = await open_client(port)
+        await c2.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        self.assertEqual(json.loads(await asyncio.wait_for(c2.recv(), 3))["t"], "config")
+
+    async def test_device_write_timeout_releases_slot(self):
+        """端末が受信しない（下りの書き込みが詰まる）場合に、書き込み期限で枠が空く。"""
+        port = await self.boot(FloodNative, send_timeout=0.5, mic_timeout=30, inbox_max=100000)
+        c1 = await open_client(port)
+        await c1.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        await c1.recv()
+        await c1.send_json({"t": "start"})
+        # 以後 c1 は一切読まない（TCPの受信バッファが詰まる）
+        await asyncio.sleep(2.5)
+        c2 = await open_client(port)
         await c2.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
         self.assertEqual(json.loads(await asyncio.wait_for(c2.recv(), 3))["t"], "config")
 

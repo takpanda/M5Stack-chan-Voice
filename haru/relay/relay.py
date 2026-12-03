@@ -356,6 +356,23 @@ class Relay:
                 await ws.close()
                 log.info("session closed")
 
+    @staticmethod
+    async def _get(inbox: "asyncio.Queue", timeout: float | None = None):
+        """inboxから1件。受信側が終了していたら（キューが満杯でも）WSClosedを送出する。"""
+        if inbox.dead.is_set() and inbox.empty():
+            raise WSClosed("device connection ended")
+        g = asyncio.ensure_future(inbox.get())
+        d = asyncio.ensure_future(inbox.dead.wait())
+        try:
+            done, _ = await asyncio.wait({g, d}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if g in done:
+                return g.result()
+            if d in done:
+                raise WSClosed("device connection ended")
+            raise asyncio.TimeoutError
+        finally:
+            g.cancel(); d.cancel()
+
     async def _next_json(self, inbox: "asyncio.Queue", timeout: float, what: str) -> dict[str, Any]:
         """inboxから次のJSON制御メッセージ（期限つき）。pingには応答し、音声は読み捨てる。"""
         deadline = time.perf_counter() + timeout
@@ -363,7 +380,7 @@ class Relay:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 raise asyncio.TimeoutError(what)
-            item = await asyncio.wait_for(inbox.get(), remaining)
+            item = await self._get(inbox, remaining)
             if isinstance(item, Exception):
                 raise item
             if isinstance(item, str):
@@ -374,6 +391,7 @@ class Relay:
 
     async def session(self, ws: WebSocket) -> None:
         inbox: asyncio.Queue = asyncio.Queue(self.inbox_max)
+        inbox.dead = asyncio.Event()   # 受信側が終了したことを、キューの空きに依存せず伝える
         ws.send_timeout = self.send_timeout
 
         async def pump() -> None:
@@ -391,6 +409,8 @@ class Relay:
                     inbox.put_nowait(e)
                 except asyncio.QueueFull:
                     pass
+            finally:
+                inbox.dead.set()
 
         pump_task = asyncio.ensure_future(pump())
         try:
@@ -450,7 +470,7 @@ class Relay:
 
         async def watch_device() -> None:
             while True:
-                item = await inbox.get()
+                item = await self._get(inbox)
                 if isinstance(item, Exception):
                     raise item
                 if isinstance(item, str):
@@ -529,7 +549,7 @@ class Relay:
                 try:
                     if remaining <= 0:
                         raise asyncio.TimeoutError
-                    msg = await asyncio.wait_for(inbox.get(), remaining)
+                    msg = await self._get(inbox, remaining)
                 except asyncio.TimeoutError:
                     await self.resync(ws, f"no valid mic audio for {self.mic_timeout:g}s")
                     raise WSClosed("mic timeout")

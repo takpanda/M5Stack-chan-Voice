@@ -487,6 +487,19 @@ class Backpressure(Release):
 
 
 class RecorderTest(unittest.TestCase):
+    def test_chunk_pair_is_all_or_nothing(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            rec = R.Recorder(Path(d), 0.005, ("mic", "mic_aec"))   # 約5.2KB
+            pcm = bytes(1600)
+            rec.chunk({"mic": pcm, "mic_aec": pcm}); rec.event("mic_sent", 0, 0)
+            self.assertTrue(rec.active)
+            rec.chunk({"mic": pcm, "mic_aec": pcm})   # 2回目は上限を超えるので、どちらも書かない
+            self.assertFalse(rec.active)
+            sizes = {p.name.split("-", 2)[-1]: p.stat().st_size for p in Path(d).glob("*.wav")}
+            self.assertEqual(sizes["mic.wav"], sizes["mic_aec.wav"])
+            self.assertEqual(sizes["mic.wav"], 44 + 1600)
+
     def test_cap_stops_recording(self):
         d = tempfile.mkdtemp()
         rec = R.Recorder(__import__("pathlib").Path(d), 0.001)   # 約1KB

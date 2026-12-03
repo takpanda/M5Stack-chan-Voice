@@ -62,7 +62,12 @@ def main() -> None:
         if raws[name]:   # 中継側エコー抑圧あり: 抑圧前（端末が送ったそのまま）との比較
             rp = sorted(raws[name])
             med_raw, med = statistics.median(rp), statistics.median(peaks)
-            red = f"{20 * math.log10(med_raw / med):.1f}dB" if med > 0 and med_raw > 0 else "n/a"
+            if med_raw <= 0:
+                red = "n/a（抑圧前も0）"
+            elif med <= 0:
+                red = "完全抑圧（抑圧後の中央値0）"
+            else:
+                red = f"{20 * math.log10(med_raw / med):.1f}dB"
             print(f"  └ 抑圧前ピーク中央値={med_raw} p95={rp[int(len(rp) * 0.95) - 1]} → 抑圧後 中央値={med}（ピーク中央値の低減 {red}）")
 
 

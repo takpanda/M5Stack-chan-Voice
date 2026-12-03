@@ -62,6 +62,22 @@ class EchoCancellerTest(unittest.TestCase):
         self.assertGreater(rms(out, 14.2, 14.45), 0.5 * rms(near, 14.2, 14.45))
         self.assertGreater(float(np.abs(out[seg]).max()), 3000)
 
+    def test_short_small_near_end_tone_over_strong_echo_is_kept(self):
+        # 強いエコー中に重なる、エコーより小さい短い入力（BEE-658 レビュー指摘の再現）
+        for nonlinear in (False, True):
+            ref, mic, _ = simulate(nonlinear=nonlinear)
+            t = np.arange(int(0.2 * RATE)) / RATE
+            tone = (3000 * np.sin(2 * np.pi * 430 * t)).astype(int)
+            a = int(9 * RATE) + JIT
+            mic = mic.copy()
+            mic[a : a + len(tone)] = np.clip(mic[a : a + len(tone)].astype(int) + tone, -32768, 32767)
+            out = run(ref, mic)
+            seg = out[a : a + len(tone)]
+            chunks = [np.abs(seg[i : i + CHUNK]).max() for i in range(0, len(seg) - CHUNK + 1, CHUNK)]
+            self.assertTrue(all(c > 1000 for c in chunks), (nonlinear, chunks))   # 上りの検出閾値(1000)を超える
+            # 同じ区間のエコーのみ（トーンなし）は小さいまま
+            self.assertLess(rms(out, 11, 12), 100)
+
     def test_without_aec_echo_stays(self):
         ref, mic, _ = simulate()
         self.assertGreater(rms(mic, 8, 13.5), 1000)   # 比較用: 抑圧前のエコーは大きい

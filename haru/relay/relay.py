@@ -287,6 +287,18 @@ class Recorder:
                 log.error("recording write failed: %s", e)
                 self.close()
 
+    def chunk(self, pcms: dict[str, bytes]) -> None:
+        """同じチャンクの複数WAV（抑圧前後）と、続くtrace 1行を、容量上限内で全部書けるときだけ書く（対を崩さない）。"""
+        if not self.wavs:
+            return
+        need = sum(len(p) for p in pcms.values()) + 40
+        if self.written + need > self.max_bytes:
+            log.warning("recording stopped: reached %d MB", self.max_bytes >> 20)
+            self.close()
+            return
+        for name, pcm in pcms.items():
+            self.audio(name, pcm)
+
     def event(self, event: str, idx: int, peak: int, clip_pct: float = 0.0, extra: str = "") -> None:
         if self.csv:
             try:
@@ -620,15 +632,14 @@ class Relay:
                     raw = pcm
                     pcm, info = canceller.process(raw, idx)
                     extra = f" raw_peak={raw_pk} suppressed={int(info['suppressed'])}"
-                    rec.audio("mic_aec", pcm)
-                    pcm_rec = raw
+                    pcm_rec = {"mic": raw, "mic_aec": pcm}
                 else:
-                    pcm_rec = pcm
+                    pcm_rec = {"mic": pcm}
                 await native.send(N_AUDIO, s16_to_native(pcm))   # ログ・記録は送信完了後
                 pk, clip = peak_s16(pcm), clip_pct(pcm)
                 state["mic_chunks"] += 1
                 state["mic_peak"] = max(state["mic_peak"], pk)
-                rec.audio("mic", pcm_rec)
+                rec.chunk(pcm_rec)   # nativeへ送った後に、前後PCMとtraceを対で記録
                 rec.event("mic_sent", idx, pk, clip, f"flags={flags} spk_active={int(state['spk_active'])}{extra}")
                 saturated = clip >= SATURATED_PCT
                 if saturated and not sat_on:

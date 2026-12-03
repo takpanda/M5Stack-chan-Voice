@@ -26,22 +26,19 @@ EPS = 1e-9
 
 class EchoCanceller:
     def __init__(self, jitter_ms: int = 150, partitions: int = DEFAULT_PARTITIONS, mu: float = 0.3,
-                 suppress_ratio: float = 0.5, suppress_floor: float = 0.0, ref_active_peak: float = 200 / 32768,
-                 release_chunks: int = 3):
+                 suppress_ratio: float = 0.02, suppress_floor: float = 0.0, ref_active_peak: float = 200 / 32768):
         self.B = CHUNK
         self.P = partitions
         self.mu = mu
         self.jitter_off = jitter_ms * RATE // 1000
-        self.suppress_ratio = suppress_ratio     # 残差エネルギー/マイクエネルギーがこれ未満ならエコーのみとみなす
+        self.suppress_ratio = suppress_ratio     # 残差エネルギー/推定エコーエネルギーがこれ未満（収束後の残留 約-30dB より緩い -17dB）ならエコーのみとみなす。近端音声が混ざると残差が大きくなり、この比を超えて通す
         self.suppress_floor = suppress_floor     # 抑圧時の最小ゲイン（0 = 完全に無音）
         self.ref_active = ref_active_peak
-        self.release_chunks = release_chunks     # 抑圧を解除するまでの保持（語尾の欠けを防ぐ）
         self.W = np.zeros((self.P, self.B + 1), dtype=np.complex128)
         self.power = np.full(self.B + 1, 1e-4)   # 参照パワーの平滑値（ビンごと、全パーティション合計）
         self.ref = np.zeros(0, dtype=np.float32)
         self.ref_base = 0                        # self.ref[0] の下りサンプルidx
         self.ref_end = 0                         # 次に積む下りidx
-        self._hold = 0
         self._gain = 1.0
 
     # ------------------------------------------------------------- 参照
@@ -100,12 +97,9 @@ class EchoCanceller:
             self.W = np.fft.rfft(w, axis=1)
 
         # 残留エコー抑圧: 参照が鳴っていて、残差がマイク音に比べて十分小さい=エコーだけ、のとき絞る
-        echo_only = ref_peak >= self.ref_active and e_res < self.suppress_ratio * e_mic
-        if echo_only:
-            self._hold = self.release_chunks
-        elif self._hold > 0:
-            self._hold -= 1
-        suppress = self._hold > 0 and ref_peak >= self.ref_active * 0.25
+        echo_only = ref_peak >= self.ref_active and e_res < self.suppress_ratio * e_echo
+        # 保持（ホールド）は置かない: 近端音声の立ち上がりチャンクを落とさないため、判定はチャンクごと
+        suppress = echo_only
         target = self.suppress_floor if suppress else 1.0
         # 絞るのは速く、戻すのは次チャンクで（チャンク内は線形補間でクリックを避ける）
         g = np.linspace(self._gain, target, B, endpoint=False)

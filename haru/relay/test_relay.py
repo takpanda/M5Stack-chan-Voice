@@ -672,6 +672,131 @@ class SpeechGuard(unittest.IsolatedAsyncioTestCase):
                     f(bad) if bad is not None.__class__ else R.resolve_guard_setting(config, "x", float("inf"), 1.0)
 
 
+class PacedNative(ChattyNative):
+    """実時間に近い間隔でフレームを出し続ける偽native（interrupt が送信途中に効くことの確認用）。"""
+    frames = 60
+    answer_frames = 3
+    pace = 0.04
+
+    async def handle(self, r, w):
+        n = R.Native(r, w)
+        await n.send(R.N_ASSETS, b"{}")
+        kind, payload = await n.read()
+        self.started = json.loads(payload)
+        await n.send(R.N_HELLO, b"{}")
+        loud = 0
+        answered = False
+
+        async def drain():
+            nonlocal loud
+            while True:
+                kind, _ = await n.read()
+                loud += kind == R.N_AUDIO
+
+        reader = asyncio.ensure_future(drain())
+        try:
+            i = 0
+            while i < self.frames or not answered:
+                if i < self.frames:
+                    await n.send(R.N_FRAME, self._frame(i))
+                elif loud >= 14:
+                    for j in range(self.answer_frames):
+                        await n.send(R.N_FRAME, self._frame(100 + j))
+                    answered = True
+                i += 1
+                await asyncio.sleep(self.pace)
+            await reader
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            reader.cancel()
+            w.close()
+
+
+class QuietNative(FakeNative):
+    """Haruが話していない（無音フレームだけ返す）偽native。"""
+
+    async def handle(self, r, w):
+        n = R.Native(r, w)
+        await n.send(R.N_ASSETS, b"{}")
+        await n.read()
+        await n.send(R.N_HELLO, b"{}")
+        try:
+            for i in range(200):
+                await n.send(R.N_FRAME, struct.pack("<If", i, 50.0) + bytes(3200 * 2 * 4))
+                await asyncio.sleep(0.04)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            w.close()
+
+
+class Interrupt(SpeechGuard):
+    """BEE-666: 端末のタップ停止（interrupt）で、Haruの今の応答を打ち切り、ユーザーが話したら通常に戻る。"""
+
+    async def test_interrupt_stops_playback_and_buffer(self):
+        port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0)   # 安全装置は無効（interrupt単独の効果）
+        c = await self.ready_client(port)
+        self.assertTrue(all(p > 0 for p in await self.spk_frame_peaks(c, 3)))   # 発話中
+        await c.send_json({"t": "interrupt"})
+        peaks = await self.spk_frame_peaks(c, 12)
+        self.assertEqual(peaks[3:], [0] * 9, peaks)   # 数フレーム（送信中・送信待ち）以内に無音になり、再開しない
+
+    async def test_interrupt_then_user_voice_gets_normal_answer(self):
+        port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0, resume_voice_ms=300)
+        c = await self.ready_client(port)
+        await self.spk_frame_peaks(c, 2)
+        await c.send_json({"t": "interrupt"})
+        peaks = await self.spk_frame_peaks(c, 12)
+        self.assertEqual(peaks[-3:], [0, 0, 0])
+        loud = (np.sin(np.arange(R.CHUNK) / 5.0) * 8000).astype("<i2").tobytes()
+        got = []
+        async def talk():
+            for i in range(60):
+                await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * R.CHUNK, loud))
+                await asyncio.sleep(0.01)
+        t = asyncio.ensure_future(talk())
+        try:
+            while len(got) < 20 and not (sum(1 for p in got if p > 0) >= 3):
+                got += await self.spk_frame_peaks(c, 1)
+        finally:
+            t.cancel()
+        self.assertGreaterEqual(sum(1 for p in got if p > 0), 3, got)   # ユーザーが話した後の応答は通る
+
+    async def test_interrupt_while_idle_is_harmless(self):
+        port = await self.boot(native_cls=QuietNative, mode="mute")
+        c = await self.ready_client(port)
+        await c.send_json({"t": "interrupt"})
+        await c.send_json({"t": "interrupt"})
+        await c.send_json({"t": "ping", "ts": 1})
+        seen = False
+        for _ in range(60):   # エラー・切断が起きず、pong が返る
+            m = await c.recv()
+            if isinstance(m, str):
+                j = json.loads(m)
+                self.assertNotEqual(j.get("t"), "error")
+                if j.get("t") == "pong":
+                    seen = True
+                    break
+        self.assertTrue(seen)
+
+    async def test_interrupt_after_response_ended_is_ignored(self):
+        port = await self.boot(native_cls=ChattyNative, mode="mute", max_unprompted_speech=0)
+        ChattyNative.frames = 3
+        try:
+            c = await self.ready_client(port)
+            await self.spk_frame_peaks(c, 3)
+            await asyncio.sleep(R.INTERRUPT_GRACE_S + 0.2)
+            await c.send_json({"t": "interrupt"})
+            await c.send_json({"t": "ping", "ts": 2})
+            while True:
+                m = await c.recv()
+                if isinstance(m, str) and json.loads(m).get("t") == "pong":
+                    break
+        finally:
+            ChattyNative.frames = 20
+
+
 class ReferenceConfigTest(unittest.TestCase):
     def test_persistent_file_cli_precedence_and_invalid_path(self):
         with tempfile.TemporaryDirectory() as root:

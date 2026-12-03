@@ -227,6 +227,16 @@ static void stopStreaming() {
   MicChunk tmp; while (xQueueReceive(micQ, &tmp, 0) == pdTRUE) {}
 }
 
+// タップ停止（BEE-666）: 中継へ interrupt を送り、端末に溜まっている再生音声を破棄する。
+// 再生は止めて resyncReq を立て、次のSPKメッセージで途中フレームの読み捨て→次の完全なフレームから再開する（§6.1 の再同期と同じ手順）。
+// 中継は打ち切り後、ユーザーが話すまで無音のフレームを送る。
+static void interruptPlayback() {
+  JsonDocument s; s["t"] = "interrupt"; sendJson(s);
+  playing = false; resumeAt = 0; underrunStart = 0; stUnderrunRunMs = 0; resyncReq = true;
+  ringClear();
+  dbg("tap: interrupt");
+}
+
 static void onText(const char* p, size_t n) {
   JsonDocument d;
   if (deserializeJson(d, p, n)) return;
@@ -290,7 +300,7 @@ static void drawStatus() {
   M5.Display.setCursor(4, 56); M5.Display.printf("mic %5u spk %5u", (unsigned)stMicPeak, (unsigned)stSpkPeak);
   M5.Display.setCursor(4, 82); M5.Display.printf("buf %dms ur %u", (int)stBufMs, (unsigned)stUnderrun);
   M5.Display.setCursor(4, 108); M5.Display.printf("rssi %d %s", WiFi.RSSI(), muteMode ? "mute" : "full");
-  M5.Display.setCursor(4, 134); M5.Display.print(wantRun ? "touch: stop" : "touch: start");
+  M5.Display.setCursor(4, 134); M5.Display.print(!wantRun ? "touch: start" : (conn == C_RUN ? "touch: stop Haru" : "touch: stop"));
   M5.Display.endWrite();
 }
 
@@ -352,8 +362,9 @@ void loop() {
     dbg("mic_peak=%u spk_peak=%u buf=%dms ur=%u or=%u rssi=%d mic_rate=%u Hz qdrop=%u", (unsigned)stMicPeak, (unsigned)stSpkPeak, (int)stBufMs, (unsigned)stUnderrun, (unsigned)stOverrun, WiFi.RSSI(),
         el ? (unsigned)((uint64_t)micIdx * 1000 / el) : 0u, (unsigned)stQDrop);
   }
-  // タッチで停止/再開
+  // タッチ: 会話中（C_RUN）は Haru の発話を止める（interrupt）。会話中以外は従来どおり停止/再開
   if (M5.Touch.getCount() > 0 && M5.Touch.getDetail().wasPressed()) {
+    if (conn == C_RUN) { interruptPlayback(); drawStatus(); delay(1); return; }
     wantRun = !wantRun;
     if (!wantRun) { JsonDocument s; s["t"] = "stop"; s["reason"] = "touch"; if (conn != C_DOWN) sendJson(s); stopStreaming(); ws.disconnect(); conn = C_DOWN; statusLine = "stopped"; }
     else { ws.begin(HARU_RELAY_HOST, HARU_RELAY_PORT, "/audio"); statusLine = "connecting"; }

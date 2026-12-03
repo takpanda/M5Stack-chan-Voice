@@ -64,6 +64,7 @@ MAX_MSG = 1 << 20
 SPK_ACTIVE_PEAK = 200  # s16。ログの「発話中」判定用（プロトコル§7 C と同じ初期値）
 # Haruの自発発話の安全装置（BEE-665）。ユーザーの声が無いままHaruが話した累積秒数がこの値に達したら、再生を無音に置き換える
 MAX_UNPROMPTED_SPEECH_S = 15.0   # 0 で無効
+INTERRUPT_GRACE_S = 0.5          # interrupt（タップ停止、BEE-666）を有効にする猶予: 直近この時間内に Haru が発話中だった（発話の合間・送信遅延を含む）
 RESUME_VOICE_MS = 300            # 非発話中に声が連続してこの時間続いたら「ユーザーが話した」とみなし、カウントを戻して再生を再開
 # native.py のメッセージ種別
 N_AUDIO, N_START, N_PREPARE = 0x01, 0x02, 0x03
@@ -538,7 +539,8 @@ class Relay:
         voice_on = False
         sat_on = False
         state = {"spk_seq": 0, "spk_idx": 0, "spk_active": False, "mic_peak": 0, "frames": 0, "mic_chunks": 0,
-                 "unprompted_s": 0.0, "muted_by_guard": False, "voice_run": 0, "cuts": 0}
+                 "unprompted_s": 0.0, "muted_by_guard": False, "voice_run": 0, "cuts": 0,
+                 "last_active_t": None, "interrupts": 0}
         t_ready = time.perf_counter()
 
         async def downlink() -> None:
@@ -554,6 +556,8 @@ class Relay:
                     pcm = native_to_s16(payload[8:], self.output_gain)
                     pk = peak_s16(pcm)
                     active = pk >= SPK_ACTIVE_PEAK
+                    if active and not state["muted_by_guard"]:
+                        state["last_active_t"] = time.perf_counter()
                     if state["muted_by_guard"]:
                         pcm, pk, active = bytes(len(pcm)), 0, False   # 安全装置作動中: 拍（時間軸）は保ったまま無音を送る
                     elif active and self.max_unprompted_speech > 0:
@@ -569,6 +573,8 @@ class Relay:
                     rec.event("spk_frame", state["spk_idx"], pk, 0.0, f"frame={idx} step_ms={step_ms:.1f}")
                     chunks = split_frame(pcm)
                     for i, c in enumerate(chunks):
+                        if state["muted_by_guard"] and any(c):
+                            c, active = bytes(len(c)), False   # interrupt/安全装置が送信途中に作動: 残りのチャンクも無音にする（拍は保つ）
                         if canceller:
                             canceller.push_ref(c, state["spk_idx"])   # 端末へ送るのと同じサンプルidxで参照に積む
                         flags = F_FRAME_END if i == len(chunks) - 1 else 0
@@ -580,6 +586,18 @@ class Relay:
                     log.info("frame %d step=%.1fms spk_peak=%d%s mic_peak=%d", idx, step_ms, pk,
                              " [HARU SPEAKING]" if active else "", state["mic_peak"])
                     state["mic_peak"] = 0
+
+        def interrupt() -> None:
+            """端末のタップ停止（BEE-666）。Haru の今の応答を打ち切る: 以降の下りを無音に置き換え、ユーザーが話すまで再開しない
+            （BEE-665 の安全装置と同じ仕組み）。Haru が話していない時（直近 INTERRUPT_GRACE_S 秒に発話なし）は何もしない。"""
+            lat = state["last_active_t"]
+            if state["muted_by_guard"] or lat is None or time.perf_counter() - lat > INTERRUPT_GRACE_S:
+                log.info("interrupt ignored (Haru is not speaking%s)", "; already muted" if state["muted_by_guard"] else "")
+                return
+            state["muted_by_guard"], state["spk_active"] = True, False
+            state["interrupts"] += 1
+            log.info("INTERRUPT: device tap; muting Haru playback until the user speaks")
+            rec.event("interrupt", state["spk_idx"], 0, 0.0, "tap")
 
         async def uplink() -> None:
             nonlocal voice_on, sat_on
@@ -610,6 +628,8 @@ class Relay:
                         await ws.send(json.dumps({"t": "pong", "ts": j.get("ts")}))
                     elif t == "stats":
                         log.info("stats %s", {k: v for k, v in j.items() if k != "t"})
+                    elif t == "interrupt":
+                        interrupt()
                     elif t in ("stop", "error"):
                         raise WSClosed(f"device {t}: {j.get('reason') or j.get('code')}")
                     continue
@@ -695,8 +715,8 @@ class Relay:
             for t in tasks:
                 t.cancel()
             rec.close()
-            log.info("session end: %d frames out, %d mic chunks in, %.1fs, speech guard cuts %d", state["frames"], state["mic_chunks"],
-                     time.perf_counter() - t_ready, state["cuts"])
+            log.info("session end: %d frames out, %d mic chunks in, %.1fs, speech guard cuts %d, interrupts %d", state["frames"], state["mic_chunks"],
+                     time.perf_counter() - t_ready, state["cuts"], state["interrupts"])
 
     async def resync(self, ws: WebSocket, reason: str) -> None:
         log.warning("resync: %s", reason)

@@ -168,6 +168,36 @@ class Session(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.native.audio[0]), 800 * 2 * 4)
         self.assertEqual(self.native.started["language"], "ja")
 
+    async def _mic_to_native(self, relay_kwargs, rec_dir=None):
+        self.relay.aec = relay_kwargs
+        from pathlib import Path
+        self.relay.record_dir = Path(rec_dir) if rec_dir else None
+        c = await open_client(self.port)
+        await self.handshake(c)
+        await c.recv()
+        mic = (np.ones(800) * 3000).astype("<i2").tobytes()
+        for i in range(3):
+            await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * 800, mic))
+        await asyncio.sleep(0.3)
+        if rec_dir:   # 録音はセッション終了で閉じる（trace の書き出し）
+            c.w.close()
+            await asyncio.sleep(0.3)
+        return mic
+
+    async def test_aec_passes_mic_unchanged_when_disabled(self):
+        mic = await self._mic_to_native(False)
+        self.assertEqual(self.native.audio[0][:3200], R.s16_to_native(mic)[:3200])
+
+    async def test_aec_enabled_records_raw_and_processed(self):
+        from pathlib import Path
+        await self._mic_to_native(True, self.tmp)
+        self.assertEqual(len(self.native.audio), 3)
+        self.assertEqual(len(self.native.audio[0]), 800 * 2 * 4)
+        names = {p.name.split("-", 2)[-1] for p in Path(self.tmp).glob("*-*")}
+        self.assertIn("mic_aec.wav", names)
+        trace = next(Path(self.tmp).glob("*-trace.csv")).read_text()
+        self.assertIn("raw_peak=3000", trace)
+
     async def test_gap_filled_and_big_gap_resync(self):
         c = await open_client(self.port)
         await self.handshake(c)
@@ -457,6 +487,19 @@ class Backpressure(Release):
 
 
 class RecorderTest(unittest.TestCase):
+    def test_chunk_pair_is_all_or_nothing(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            rec = R.Recorder(Path(d), 0.005, ("mic", "mic_aec"))   # 約5.2KB
+            pcm = bytes(1600)
+            rec.chunk({"mic": pcm, "mic_aec": pcm}); rec.event("mic_sent", 0, 0)
+            self.assertTrue(rec.active)
+            rec.chunk({"mic": pcm, "mic_aec": pcm})   # 2回目は上限を超えるので、どちらも書かない
+            self.assertFalse(rec.active)
+            sizes = {p.name.split("-", 2)[-1]: p.stat().st_size for p in Path(d).glob("*.wav")}
+            self.assertEqual(sizes["mic.wav"], sizes["mic_aec.wav"])
+            self.assertEqual(sizes["mic.wav"], 44 + 1600)
+
     def test_cap_stops_recording(self):
         d = tempfile.mkdtemp()
         rec = R.Recorder(__import__("pathlib").Path(d), 0.001)   # 約1KB

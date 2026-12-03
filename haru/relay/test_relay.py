@@ -436,8 +436,7 @@ class FloodNative(FakeNative):
         await n.send(R.N_HELLO, b"{}")
         try:
             for i in range(3000):
-                body = np.repeat((np.arange(3200) % 1000 / 1000.0 * 0.5).astype("<f4"), 2).tobytes() if i >= self.speak_after else bytes(3200 * 2 * 4)
-                await n.send(R.N_FRAME, struct.pack("<If", i, 50.0) + body)
+                await n.send(R.N_FRAME, struct.pack("<If", i, 50.0) + bytes(3200 * 2 * 4))
         except (ConnectionError, asyncio.CancelledError):
             pass
         finally:
@@ -678,6 +677,7 @@ class PacedNative(ChattyNative):
     frames = 60                 # 旧応答（ユーザーが話しても続く）。ピーク約16380
     answer_frames = 3           # 旧応答が終わった後、ユーザーの声が届いていれば出す新応答。ピーク約6550
     pace = 0.04
+    gap = None                  # (開始, 終了) フレーム番号: 旧応答の途中に入れる無音の間
 
     async def handle(self, r, w):
         n = R.Native(r, w)
@@ -698,7 +698,9 @@ class PacedNative(ChattyNative):
         try:
             i = 0
             while i < self.frames or not answered:
-                if i < self.frames:
+                if i < self.frames and self.gap and self.gap[0] <= i < self.gap[1]:
+                    await n.send(R.N_FRAME, struct.pack("<If", i, 50.0) + bytes(3200 * 2 * 4))
+                elif i < self.frames:
                     await n.send(R.N_FRAME, self._frame(i))
                 elif loud >= 14 and i >= self.frames + 12:   # 旧応答が終わって約0.5秒の間（無音フレーム）を置いてから応答する
                     for j in range(self.answer_frames):
@@ -748,9 +750,9 @@ class Interrupt(SpeechGuard):
         peaks = await self.spk_frame_peaks(c, 12)
         self.assertEqual(peaks[3:], [0] * 9, peaks)   # 数フレーム（送信中・送信待ち）以内に無音になり、再開しない
 
-    async def test_interrupt_then_user_voice_gets_only_new_answer(self):
-        # 停止した旧応答は、ユーザーが話しても再生されない。旧応答が終わった後の新応答だけが聞こえる
-        PacedNative.frames = 30
+    async def only_new_answer(self, talk_chunks, gap=None):
+        """interrupt後、ユーザーが talk_chunks チャンク話す（以降は無音のマイク）。旧応答は再生されず、新応答だけが通ること。"""
+        PacedNative.frames, PacedNative.gap = 30, gap
         try:
             port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0, resume_voice_ms=300)
             c = await self.ready_client(port)
@@ -759,8 +761,8 @@ class Interrupt(SpeechGuard):
             loud = (np.sin(np.arange(R.CHUNK) / 5.0) * 8000).astype("<i2").tobytes()
 
             async def talk():
-                for i in range(200):   # 実時間（33ms/チャンク）で話し続ける
-                    await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * R.CHUNK, loud))
+                for i in range(300):   # 実時間（33ms/チャンク）。talk_chunks 以降は無音
+                    await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * R.CHUNK, loud if i < talk_chunks else bytes(R.CHUNK * 2)))
                     await asyncio.sleep(0.03)
             t = asyncio.ensure_future(talk())
             try:
@@ -773,7 +775,16 @@ class Interrupt(SpeechGuard):
             self.assertFalse(any(p > 10000 for p in after), after)             # 旧応答（約16380）は再生されない
             self.assertGreaterEqual(sum(1 for p in after if 5000 < p < 8000), 3, after)   # 新応答（約6550）は通る
         finally:
-            PacedNative.frames = 60
+            PacedNative.frames, PacedNative.gap = 60, None
+
+    async def test_interrupt_then_user_voice_gets_only_new_answer(self):
+        await self.only_new_answer(talk_chunks=300)   # 停止した旧応答は、ユーザーが話し続けても再生されない
+
+    async def test_old_response_pause_does_not_revive_it(self):
+        await self.only_new_answer(talk_chunks=300, gap=(14, 17))   # 旧応答の途中の間（約0.4秒）の後も、旧応答は再生されない
+
+    async def test_user_finishing_before_old_response_ends_still_gets_answer(self):
+        await self.only_new_answer(talk_chunks=14)   # 旧応答の継続中に約467msで話し終えても、新応答は再生される
 
     async def test_interrupt_silences_remaining_chunks_of_inflight_frame(self):
         # 送信途中のフレーム: 1チャンク目を送った直後（2〜4チャンク目の前）に interrupt が届く

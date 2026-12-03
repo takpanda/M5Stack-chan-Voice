@@ -65,6 +65,7 @@ SPK_ACTIVE_PEAK = 200  # s16。ログの「発話中」判定用（プロトコ�
 # Haruの自発発話の安全装置（BEE-665）。ユーザーの声が無いままHaruが話した累積秒数がこの値に達したら、再生を無音に置き換える
 MAX_UNPROMPTED_SPEECH_S = 15.0   # 0 で無効
 INTERRUPT_GRACE_S = 0.5          # interrupt（タップ停止、BEE-666）を有効にする猶予: 直近この時間内に Haru が発話中だった（発話の合間・送信遅延を含む）
+INTERRUPT_QUIET_S = 1.0          # interrupt後、Haruの実出力がこの時間続けて無音になったら「停止した応答が終わった」とみなす（応答途中の短い間では再開しない）
 RESUME_VOICE_MS = 300            # 非発話中に声が連続してこの時間続いたら「ユーザーが話した」とみなし、カウントを戻して再生を再開
 # native.py のメッセージ種別
 N_AUDIO, N_START, N_PREPARE = 0x01, 0x02, 0x03
@@ -540,7 +541,8 @@ class Relay:
         sat_on = False
         state = {"spk_seq": 0, "spk_idx": 0, "spk_active": False, "mic_peak": 0, "frames": 0, "mic_chunks": 0,
                  "unprompted_s": 0.0, "muted_by_guard": False, "voice_run": 0, "cuts": 0,
-                 "last_active_t": None, "interrupts": 0, "interrupted": False, "raw_active": False}
+                 "last_active_t": None, "interrupts": 0, "interrupted": False, "raw_active": False,
+                 "raw_quiet_s": 0.0, "user_spoke": False}
         t_ready = time.perf_counter()
 
         async def downlink() -> None:
@@ -557,6 +559,8 @@ class Relay:
                     pk = peak_s16(pcm)
                     active = pk >= SPK_ACTIVE_PEAK
                     state["raw_active"] = active   # 無音置換前の、Haruが実際に出している音の有無（interrupt後の応答境界の判定用）
+                    state["raw_quiet_s"] = 0.0 if active else state["raw_quiet_s"] + len(pcm) / 2 / RATE
+                    try_release_interrupt(state["spk_idx"], pk)
                     if active and not state["muted_by_guard"]:
                         state["last_active_t"] = time.perf_counter()
                     if state["muted_by_guard"]:
@@ -596,9 +600,17 @@ class Relay:
                 log.info("interrupt ignored (Haru is not speaking%s)", "; already muted" if state["muted_by_guard"] else "")
                 return
             state["muted_by_guard"], state["spk_active"], state["interrupted"] = True, False, True
+            state["user_spoke"] = False
             state["interrupts"] += 1
             log.info("INTERRUPT: device tap; muting Haru playback until the user speaks")
             rec.event("interrupt", state["spk_idx"], 0, 0.0, "tap")
+
+        def try_release_interrupt(idx: int, pk: int) -> None:
+            """interrupt後の再開: タップ後にユーザーの発話が成立し、かつ停止した応答が終わった（Haruの実出力が INTERRUPT_QUIET_S 無音）とき。"""
+            if state["interrupted"] and state["user_spoke"] and state["raw_quiet_s"] >= INTERRUPT_QUIET_S:
+                log.info("interrupt released: user spoke and the stopped response ended (idx=%d)", idx)
+                rec.event("speech_guard_release", idx, pk)
+                state["unprompted_s"], state["muted_by_guard"], state["interrupted"], state["user_spoke"] = 0.0, False, False, False
 
         async def uplink() -> None:
             nonlocal voice_on, sat_on
@@ -699,12 +711,16 @@ class Relay:
                 voice_on = voice
                 # 安全装置のリセット: Haruが黙っている間の声だけを「ユーザーの発話」とみなす（再生中の回り込みでは戻さない）
                 state["voice_run"] = state["voice_run"] + 1 if (loud and not state["spk_active"]) else 0
-                if state["voice_run"] >= 1 and state["voice_run"] * CHUNK * 1000 / RATE >= self.resume_voice_ms and (state["unprompted_s"] or state["muted_by_guard"]) \
-                        and not (state["interrupted"] and state["raw_active"]):   # interrupt後は、停止した応答が終わる（Haruが黙る）まで解除しない
+                voiced = state["voice_run"] >= 1 and state["voice_run"] * CHUNK * 1000 / RATE >= self.resume_voice_ms
+                if state["interrupted"]:
+                    if voiced:
+                        state["user_spoke"] = True   # 発話が成立した事実を覚える（その後に黙っても、応答の終了を待って再開できる）
+                    try_release_interrupt(idx, pk)
+                elif voiced and (state["unprompted_s"] or state["muted_by_guard"]):
                     if state["muted_by_guard"]:
                         log.info("speech guard released: user voice detected (peak=%d idx=%d)", pk, idx)
                         rec.event("speech_guard_release", idx, pk)
-                    state["unprompted_s"], state["muted_by_guard"], state["interrupted"] = 0.0, False, False
+                    state["unprompted_s"], state["muted_by_guard"] = 0.0, False
 
         tasks = [asyncio.ensure_future(downlink()), asyncio.ensure_future(uplink())]
         try:

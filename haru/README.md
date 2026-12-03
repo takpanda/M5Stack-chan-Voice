@@ -45,7 +45,7 @@ CoreS3-Lite ──ws://192.168.1.102:7900/audio (24kHz s16le, 800サンプル/�
 
 ## 常駐化（launchd・自動起動、BEE-661）
 
-native サーバーと中継を LaunchAgent（`com.haru.native` / `com.haru.relay`）として常駐させる。定義は `haru/launchd/`。`KeepAlive` で異常終了時に自動再起動（`ThrottleInterval` 10秒）。中継は native のソケットができるまで最大300秒待ってから起動し（起動順）、端末は2秒間隔で再接続する。
+native サーバーと中継を LaunchAgent（`com.haru.native` / `com.haru.relay`）として常駐させる。定義は `haru/launchd/`。`KeepAlive` で異常終了時に自動再起動（`ThrottleInterval` 10秒）。中継は native のソケットができるまで最大300秒待ってから起動し（起動順。できなければログに理由を出して終了し、launchd が再試行する）、端末は2秒間隔で再接続する。
 
 ### 前提（102で1回だけ）
 - LaunchAgent は**ユーザーのログイン後**に起動する。再起動後に人が操作しなくてよいよう、102 で **自動ログイン**（システム設定 > ユーザとグループ）を有効にする（FileVault有効だと自動ログインできない）。
@@ -56,7 +56,18 @@ native サーバーと中継を LaunchAgent（`com.haru.native` / `com.haru.rela
 cd <リポジトリ>/haru/launchd
 ./haru-service.sh install      # ~/.config/haru/haru.env を作成（既存なら触らない）→ plist生成 → 登録・起動
 ```
-設定は `~/.config/haru/haru.env`（雛形 `haru.env.example`、Git管理外）。`HARU_RELAY_MODE`（**既定 `mute`**。`full` への変更は実機での全二重確認の結論に従う）、`HARU_RELAY_EXTRA_ARGS`（`--no-aec`、`--reference-path ...` 等）、バインドアドレス、ポート、ログ先を変える。変更後は `./haru-service.sh restart`。参照音声は従来どおり `relay/relay.local.json` でも指定できる。常駐では `--record-dir` を付けない（音声が残る）。
+設定は `~/.config/haru/haru.env`（雛形 `haru.env.example`、Git管理外）。`HARU_RELAY_MODE`（**既定 `mute`**。`full` への変更は実機での全二重確認の結論に従う）、`HARU_REFERENCE_PATH`（参照音声。空白を含むパスも可）、`HARU_RELAY_EXTRA_ARGS`（`--no-aec` など空白を含まないオプション）、バインドアドレス、ポート、ログ先を変える。変更後は `./haru-service.sh restart`（plist も設定から作り直すので、ログ先の変更も反映される）。参照音声は従来どおり `relay/relay.local.json` でも指定できる。常駐では `--record-dir` を付けない（音声が残る）。
+
+### 手動起動からの切り替え（稼働中の nohup 起動分がある場合）
+手動の native / 中継が動いたまま `install` すると、中継は 7900 をバインドできず、native はソケット使用中として起動しない（launchd が10秒ごとに再試行し続ける）。先に手動分だけを止める:
+```bash
+lsof -nP -iTCP:7900 -sTCP:LISTEN        # 手動の中継のPIDを確認（relay.py であること）
+lsof -U | grep haru.sock                 # native / 中継が使うソケットとPIDを確認（native は haru_mlx.native であること）
+kill <中継のPID> <nativeのPID>           # 確認したPIDだけを個別に止める。pkill や名前一括では止めない
+lsof -nP -iTCP:7900 -sTCP:LISTEN; lsof -U | grep haru.sock   # 何も出ないことを確認
+./haru-service.sh install
+```
+作業の前後で `lsof -nP -iTCP -sTCP:LISTEN` を保存して比較し、7900 以外（7997/7998/8000/11434 等）が変わっていないことを確認する。native ラッパーは、別プロセスが使用中のソケットは削除せず終了する。
 
 ### 操作
 | 目的 | コマンド |
@@ -64,7 +75,7 @@ cd <リポジトリ>/haru/launchd
 | 状態確認（プロセス・終了コード・7900 listen・ソケット） | `./haru-service.sh status` |
 | ログ確認 | `./haru-service.sh logs`（`~/Library/Logs/haru/native.log`, `relay.log`） |
 | 再起動（設定反映） | `./haru-service.sh restart` |
-| 一時停止（手動起動やHaru.app利用の前に） | `./haru-service.sh stop`（次回ログインでまた起動する） |
+| 一時停止（手動起動やHaru.app利用の前に） | `./haru-service.sh stop`（登録を解除する。再開は `start`。次回ログインでは再び起動する） |
 | 常駐を無効化して手動起動に戻す | `./haru-service.sh uninstall` → 上の「起動手順」1→2 を使う |
 
 プロセスを `kill` しただけでは数秒で自動再起動する。止めるときは `stop` を使う。
@@ -76,7 +87,7 @@ native サーバーは**同時に1クライアント**しか受け付けない�
 - 既存の STT→LLM→TTS 系サービス（7997/7998/8000/11434 等）には触れない。ロールバック先として残す。
 
 ### 確認結果の記録（BEE-661）
-- 作成環境のMacは `.101` で、`.102` の再起動試験はできていない（下記は未実施）。受入確認は 102 で: (1) `install` → (2) 102 を再起動し、操作なしで端末が `listening` になること (3) `pkill -f relay.py` 後に自動再起動し端末が再接続すること (4) 作業前後で `lsof -nP -iTCP -sTCP:LISTEN` を比較し既存ポートが変わらないこと。
+- 作成環境のMacは `.101` で、`.102` の再起動試験はできていない（下記は未実施）。`.101` ではダミーの Python で install → 中継 kill 後のPID更新 → stop/start → ログ先変更の restart → uninstall を確認済み。受入確認は 102 で: (1) `install` → (2) 102 を再起動し、操作なしで端末が `listening` になること (3) 中継のPIDを `status` で確認して `kill <PID>` し、PIDが変わって自動再起動し端末が再接続すること (5) `stop` → `start`、`uninstall` → 手動起動で戻れること (4) 作業前後で `lsof -nP -iTCP -sTCP:LISTEN` を比較し既存ポートが変わらないこと。
 
 ## 参照音声を固定する（Mac側）
 

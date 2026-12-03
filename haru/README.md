@@ -13,6 +13,8 @@ CoreS3-Lite ──ws://192.168.1.102:7900/audio (24kHz s16le, 800サンプル/�
 | `relay/test_relay.py` | 中継のテスト（偽のnative/端末で一連の流れ・欠落補填・resync・busy・不一致を確認） |
 | `firmware/` | 端末ファーム（PlatformIO env `cores3lite_haru`）。旧I2S API(`driver/i2s.h`)で TX/RX を同一ポートで同時に動かす。M5.Mic/M5.Speaker は使わない |
 
+比較結果と実測が必要な項目は [`docs/haru-comparison.md`](../docs/haru-comparison.md) に集約する。
+
 ## 実装範囲と未実装
 
 - 実装: 24kHz、モード `full`（全二重）/ `mute`（Haru発話中は端末が上りをゼロにする。エコー対策C）、ジッタバッファ（再生開始 = 最初の上りサンプル + `jitter_ms`、アンダーラン後は途中フレームを読み捨て、次の完全なフレームの FRAME_END から `jitter_ms/2` 後に再開）、MIC欠落補填（200ms以下）、有効MIC無入力1秒・古さ500ms超・古さ200ms超が2秒継続（古さは直近10秒の最小を基準）・欠落200ms超で `resync`、端末起点の `stalled`、1端末のみ（`busy`）、ハートビートによる切断検知と自動再接続（2秒間隔）

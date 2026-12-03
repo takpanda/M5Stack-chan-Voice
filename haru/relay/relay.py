@@ -321,12 +321,14 @@ class Relay:
                  record_max_mb: float = RECORD_MAX_MB, hello_timeout: float = HELLO_TIMEOUT_S,
                  start_timeout: float = START_TIMEOUT_S, prefill_timeout: float = PREFILL_TIMEOUT_S,
                  mic_timeout: float = MIC_TIMEOUT_S, stale_sustain: float = STALE_SUSTAIN_S,
-                 send_timeout: float = SEND_TIMEOUT_S, inbox_max: int = INBOX_MAX):
+                 send_timeout: float = SEND_TIMEOUT_S, inbox_max: int = INBOX_MAX,
+                 reference_path: str | None = None):
         self.send_timeout, self.inbox_max = send_timeout, inbox_max
         self.record_dir = Path(record_dir) if record_dir else None
         self.record_max_mb = record_max_mb
         self.native_socket = native_socket
         self.language = language
+        self.reference_path = reference_path
         self.mode = mode  # full=全二重 / mute=Haru発話中は端末が上りをミュート（エコー対策C）
         self.hello_timeout, self.start_timeout, self.prefill_timeout = hello_timeout, start_timeout, prefill_timeout
         self.mic_timeout, self.stale_sustain = mic_timeout, stale_sustain
@@ -496,11 +498,14 @@ class Relay:
             request["card"] = start["card"]
         if start.get("speak_first"):
             request["speak_first"] = True
+        if self.reference_path is not None:
+            request["reference_path"] = self.reference_path
         if not await self._prefill(ws, native, inbox, request):
             return
         prefill_ms = int(1000 * (time.perf_counter() - t_start))
         await ws.send(json.dumps({"t": "ready", "ok": True, "message": "", "prefill_ms": prefill_ms}))
-        log.info("ready (prefill %d ms)", prefill_ms)
+        log.info("ready (prefill %d ms; voice reference %s)", prefill_ms,
+                 "explicit" if self.reference_path else "native default")
 
         rec = Recorder(self.record_dir, self.record_max_mb)
         rec.event("ready", 0, 0, 0.0, f"prefill_ms={prefill_ms}")
@@ -642,8 +647,33 @@ class Relay:
             pass
 
 
+def resolve_reference(config: Path, cli_path: str | None = None) -> str | None:
+    """Resolve a trusted host setting; client START values are never consulted."""
+    value = cli_path
+    if value is None and config.exists():
+        with config.open(encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError("relay.local.json must contain a JSON object")
+        value = data.get("reference_path")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("reference_path must be a non-empty file path")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError("reference_path must be absolute")
+    if not path.is_file():
+        raise ValueError("reference_path must name an existing regular file")
+    with path.open("rb") as probe:
+        if not probe.read(1):
+            raise ValueError("reference_path file is empty")
+    return str(path.resolve(strict=True))
+
+
 async def amain(args) -> None:
-    relay = Relay(args.native_socket, args.language, args.mode, args.record_dir, args.record_max_mb)
+    relay = Relay(args.native_socket, args.language, args.mode, args.record_dir, args.record_max_mb,
+                  reference_path=args.reference_path)
     server = await asyncio.start_server(relay.handle, args.host, args.port)
     log.info("listening ws://%s:%d/audio (native %s)", args.host, args.port, args.native_socket)
     async with server:
@@ -660,7 +690,12 @@ def main() -> None:
     p.add_argument("--record-max-mb", type=float, default=RECORD_MAX_MB, help="録音の上限（セッションごと。超えたら録音だけ止める）")
     p.add_argument("--mode", choices=("full", "mute"), default="mute",
                    help="既定 mute（Haru発話中は端末が上りをゼロにする。エコーループ回避）。full は検証用に明示指定（エコー対策なしでは自己発話ループになる）")
+    p.add_argument("--reference-path", help="Mac上の参照音声ファイル（絶対パス。未指定時はrelay.local.json）")
     args = p.parse_args()
+    try:
+        args.reference_path = resolve_reference(Path(__file__).with_name("relay.local.json"), args.reference_path)
+    except (OSError, ValueError) as error:
+        p.error(f"invalid voice reference: {error}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
     try:
         asyncio.run(amain(args))

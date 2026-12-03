@@ -129,7 +129,7 @@ class Session(unittest.IsolatedAsyncioTestCase):
         self.sock = os.path.join(self.tmp, "n.sock")
         self.native = FakeNative(self.sock)
         self.nserver = await asyncio.start_unix_server(self.native.handle, path=self.sock)
-        self.relay = R.Relay(self.sock)
+        self.relay = R.Relay(self.sock, mode="full")
         self.server = await asyncio.start_server(self.relay.handle, "127.0.0.1", 0)
         self.port = self.server.sockets[0].getsockname()[1]
 
@@ -240,7 +240,7 @@ class Release(unittest.IsolatedAsyncioTestCase):
     async def boot(self, native_cls=FakeNative, **kw):
         self.native = native_cls(self.sock)
         ns = await asyncio.start_unix_server(self.native.handle, path=self.sock)
-        relay = R.Relay(self.sock, **kw)
+        relay = R.Relay(self.sock, **{"mode": "full", **kw})
         srv = await asyncio.start_server(relay.handle, "127.0.0.1", 0)
         self.servers += [ns, srv]
         return srv.sockets[0].getsockname()[1]
@@ -345,6 +345,49 @@ class Release(unittest.IsolatedAsyncioTestCase):
                 break
         self.assertIsNotNone(got)
         self.assertIn("stale>200ms", got["message"])
+
+
+class StuckNative(FakeNative):
+    """HELLO/最初のフレーム後、AUDIOを一切読まない（ソケットバッファが詰まる）native。"""
+
+    async def handle(self, r, w):
+        n = R.Native(r, w)
+        await n.send(R.N_ASSETS, b"{}")
+        await n.read()
+        await n.send(R.N_HELLO, b"{}")
+        await n.send(R.N_FRAME, struct.pack("<If", 0, 50.0) + bytes(3200 * 2 * 4))
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            w.close()
+
+
+class Backpressure(Release):
+    async def test_stuck_native_releases_slot(self):
+        port = await self.boot(StuckNative, send_timeout=0.5, mic_timeout=30)
+        c1 = await self.full_session_ok(port)
+        mic = bytes(1600)
+        for i in range(400):                    # nativeが読まないので、中継のnative送信が詰まる
+            await c1.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * 800, mic))
+            if i % 20 == 0:
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(1.5)
+        c2 = await open_client(port)            # 枠が解放され、busy にならない
+        await c2.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        self.assertEqual(json.loads(await asyncio.wait_for(c2.recv(), 3))["t"], "config")
+
+    async def test_default_mode_is_mute_and_unsupported_is_error(self):
+        port = await self.boot(mode="mute")
+        c = await open_client(port)
+        await c.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full", "mute"]})
+        self.assertEqual(json.loads(await c.recv())["mode"], "mute")
+        self.assertEqual(R.Relay("x").mode, "mute")
+        c2_port = await self.boot(mode="mute")
+        c2 = await open_client(c2_port)
+        await c2.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})   # muteに非対応
+        self.assertEqual(json.loads(await c2.recv())["code"], "proto_mismatch")
 
 
 class RecorderTest(unittest.TestCase):

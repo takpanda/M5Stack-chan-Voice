@@ -43,6 +43,9 @@ KIND_MIC, KIND_SPK = 0x01, 0x02
 F_PLC, F_OVERRUN, F_MUTED, F_FRAME_END = 1, 2, 4, 8
 MAX_GAP_MS = 200
 MAX_STALE_MS = 500
+SEND_TIMEOUT_S = 3.0          # 端末/nativeへの書き込み（drain）の期限。詰まったらセッションを切って枠を解放
+CLOSE_TIMEOUT_S = 1.0
+INBOX_MAX = 256               # 受信キューの上限（MICチャンク約8.5秒分）。超えたら接続を切る
 MIC_TIMEOUT_S = 1.0           # 有効なMICチャンクが届かない時間の上限（制御メッセージでは延長しない）
 STALE_SUSTAIN_S = 2.0         # 古さ>STALE_SOFT_MS がこの時間続いたら再開始（§6.3）
 STALE_SOFT_MS = 200
@@ -101,6 +104,7 @@ class WebSocket:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         self.reader, self.writer = reader, writer
         self._lock = asyncio.Lock()
+        self.send_timeout = SEND_TIMEOUT_S
 
     @staticmethod
     def accept_key(key: str) -> str:
@@ -144,9 +148,13 @@ class WebSocket:
             head = bytes((0x80 | op, 126)) + struct.pack(">H", n)
         else:
             head = bytes((0x80 | op, 127)) + struct.pack(">Q", n)
-        async with self._lock:
-            self.writer.write(head + data)
-            await self.writer.drain()
+        try:
+            async with self._lock:
+                self.writer.write(head + data)
+                await asyncio.wait_for(self.writer.drain(), self.send_timeout)
+        except asyncio.TimeoutError:
+            self.writer.transport.abort()   # 端末が読まない（送信が詰まった）。待ち続けず切る
+            raise WSClosed("send timeout")
 
     async def recv(self) -> bytes | str:
         """次のテキスト/バイナリメッセージ。ping/pong/closeは内部で処理（close時は WSClosed）。"""
@@ -183,29 +191,33 @@ class WebSocket:
         except (asyncio.IncompleteReadError, ConnectionError) as e:
             raise WSClosed(str(e)) from e
 
+    async def _close_handshake(self) -> None:
+        await self._send_frame(8, b"")
+        # 未読の受信データを残したまま閉じるとRSTで直前のerror等が相手に届かないので、少し読み捨ててから閉じる
+        end = time.monotonic() + 0.3
+        while time.monotonic() < end:
+            if not await asyncio.wait_for(self.reader.read(65536), max(0.01, end - time.monotonic())):
+                break
+
     async def close(self) -> None:
         try:
-            await self._send_frame(8, b"")
-            # 未読の受信データを残したまま閉じるとRSTで直前のerror等が相手に届かないので、少し読み捨ててから閉じる
-            end = time.monotonic() + 0.3
-            while time.monotonic() < end:
-                if not await asyncio.wait_for(self.reader.read(65536), max(0.01, end - time.monotonic())):
-                    break
+            await asyncio.wait_for(self._close_handshake(), CLOSE_TIMEOUT_S)   # 送信が詰まっていても待ち続けない
         except Exception:
             pass
-        self.writer.close()
+        self.writer.transport.abort() if self.writer.transport.get_write_buffer_size() else self.writer.close()
 
 
 # ------------------------------------------------------------- native 接続
 
 class Native:
-    def __init__(self, reader, writer):
+    def __init__(self, reader, writer, send_timeout: float = SEND_TIMEOUT_S):
         self.reader, self.writer = reader, writer
+        self.send_timeout = send_timeout
 
     @classmethod
-    async def connect(cls, path: str) -> "Native":
+    async def connect(cls, path: str, send_timeout: float = SEND_TIMEOUT_S) -> "Native":
         r, w = await asyncio.open_unix_connection(path)
-        return cls(r, w)
+        return cls(r, w, send_timeout)
 
     async def read(self) -> tuple[int, bytes]:
         kind, n = struct.unpack("<BI", await self.reader.readexactly(5))
@@ -213,7 +225,11 @@ class Native:
 
     async def send(self, kind: int, payload: bytes) -> None:
         self.writer.write(struct.pack("<BI", kind, len(payload)) + payload)
-        await self.writer.drain()
+        try:
+            await asyncio.wait_for(self.writer.drain(), self.send_timeout)
+        except asyncio.TimeoutError:
+            self.writer.transport.abort()   # nativeが読まない。待ち続けず切る
+            raise ConnectionError("native send timeout")
 
     def close(self) -> None:
         self.writer.close()
@@ -301,10 +317,12 @@ def clip_pct(pcm: bytes) -> float:
 # ---------------------------------------------------------------- セッション
 
 class Relay:
-    def __init__(self, native_socket: str, language: str = "ja", mode: str = "full", record_dir: str | None = None,
+    def __init__(self, native_socket: str, language: str = "ja", mode: str = "mute", record_dir: str | None = None,
                  record_max_mb: float = RECORD_MAX_MB, hello_timeout: float = HELLO_TIMEOUT_S,
                  start_timeout: float = START_TIMEOUT_S, prefill_timeout: float = PREFILL_TIMEOUT_S,
-                 mic_timeout: float = MIC_TIMEOUT_S, stale_sustain: float = STALE_SUSTAIN_S):
+                 mic_timeout: float = MIC_TIMEOUT_S, stale_sustain: float = STALE_SUSTAIN_S,
+                 send_timeout: float = SEND_TIMEOUT_S, inbox_max: int = INBOX_MAX):
+        self.send_timeout, self.inbox_max = send_timeout, inbox_max
         self.record_dir = Path(record_dir) if record_dir else None
         self.record_max_mb = record_max_mb
         self.native_socket = native_socket
@@ -355,14 +373,24 @@ class Relay:
                     raise WSClosed(f"invalid json while waiting {what}")
 
     async def session(self, ws: WebSocket) -> None:
-        inbox: asyncio.Queue = asyncio.Queue()
+        inbox: asyncio.Queue = asyncio.Queue(self.inbox_max)
+        ws.send_timeout = self.send_timeout
 
         async def pump() -> None:
             try:
                 while True:
-                    await inbox.put(await ws.recv())
+                    msg = await ws.recv()
+                    try:
+                        inbox.put_nowait(msg)
+                    except asyncio.QueueFull:   # 上り処理が詰まっている（nativeが遅い等）。溜め続けず切る
+                        log.warning("inbox overflow (%d): dropping session", self.inbox_max)
+                        ws.writer.transport.abort()
+                        return
             except WSClosed as e:
-                await inbox.put(e)
+                try:
+                    inbox.put_nowait(e)
+                except asyncio.QueueFull:
+                    pass
 
         pump_task = asyncio.ensure_future(pump())
         try:
@@ -382,7 +410,10 @@ class Relay:
             await ws.send(json.dumps({"t": "error", "code": "proto_mismatch", "message": "need proto 1 and 24000 Hz", "fatal": True}))
             return
         modes = hello.get("modes", ["full"])
-        mode = self.mode if self.mode in modes else "full"
+        if self.mode not in modes:   # 端末が要求モードに対応しない場合は交渉エラー（黙ってfullに落とさない）
+            await ws.send(json.dumps({"t": "error", "code": "proto_mismatch", "message": f"device does not support mode {self.mode!r}", "fatal": True}))
+            return
+        mode = self.mode
         log.info("hello: device=%s fw=%s modes=%s -> mode=%s", hello.get("device_id"), hello.get("fw"), modes, mode)
         await ws.send(json.dumps({
             "t": "config", "proto": PROTO, "session_id": int(time.time()), "sample_rate": RATE,
@@ -394,7 +425,7 @@ class Relay:
             await ws.send(json.dumps({"t": "error", "code": "proto_mismatch", "message": "start expected", "fatal": True}))
             return
         try:
-            native = await asyncio.wait_for(Native.connect(self.native_socket), 5)
+            native = await asyncio.wait_for(Native.connect(self.native_socket, self.send_timeout), 5)
         except (OSError, asyncio.TimeoutError) as e:
             await ws.send(json.dumps({"t": "error", "code": "model_error", "message": f"native server: {e}", "fatal": True}))
             return
@@ -607,7 +638,8 @@ def main() -> None:
     p.add_argument("--language", default="ja")
     p.add_argument("--record-dir", help="指定すると上り(mic)/下り(spk)WAVとtrace CSVを保存する（検証用。音声が残るので扱いに注意）")
     p.add_argument("--record-max-mb", type=float, default=RECORD_MAX_MB, help="録音の上限（セッションごと。超えたら録音だけ止める）")
-    p.add_argument("--mode", choices=("full", "mute"), default="full", help="mute: エコー対策。Haru発話中は端末が上りをゼロにする")
+    p.add_argument("--mode", choices=("full", "mute"), default="mute",
+                   help="既定 mute（Haru発話中は端末が上りをゼロにする。エコーループ回避）。full は検証用に明示指定（エコー対策なしでは自己発話ループになる）")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
     try:

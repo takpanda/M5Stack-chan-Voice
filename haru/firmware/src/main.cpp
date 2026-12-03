@@ -21,6 +21,9 @@
 #ifndef HARU_MIC_GAIN
 #define HARU_MIC_GAIN 0x1B
 #endif
+#ifndef HARU_SPK_GAIN_PCT
+#define HARU_SPK_GAIN_PCT 100      // 再生音量(%)。ソフトウェアで減衰する（AW88298 reg0x0Cは触らない）
+#endif
 #ifndef HARU_SPK_VOL
 #define HARU_SPK_VOL 0x0064
 #endif
@@ -184,7 +187,7 @@ static void audioTask(void*) {
       }
     }
     int sp = 0;
-    for (int i = 0; i < CHUNK; i++) { int a = abs((int)mono[i]); if (a > sp) sp = a; tx[2*i] = tx[2*i+1] = mono[i]; }
+    for (int i = 0; i < CHUNK; i++) { int a = abs((int)mono[i]); if (a > sp) sp = a; tx[2*i] = tx[2*i+1] = (int16_t)((int)mono[i] * HARU_SPK_GAIN_PCT / 100); }
     stSpkPeak = sp;
     stBufMs = bufMs();
     size_t wr = 0;

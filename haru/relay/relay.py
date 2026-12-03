@@ -27,6 +27,8 @@ import time
 import wave
 from pathlib import Path
 from typing import Any
+import collections
+import csv
 
 import numpy as np
 
@@ -41,7 +43,17 @@ KIND_MIC, KIND_SPK = 0x01, 0x02
 F_PLC, F_OVERRUN, F_MUTED, F_FRAME_END = 1, 2, 4, 8
 MAX_GAP_MS = 200
 MAX_STALE_MS = 500
-MIC_TIMEOUT_S = 1.0
+MIC_TIMEOUT_S = 1.0           # 有効なMICチャンクが届かない時間の上限（制御メッセージでは延長しない）
+STALE_SUSTAIN_S = 2.0         # 古さ>STALE_SOFT_MS がこの時間続いたら再開始（§6.3）
+STALE_SOFT_MS = 200
+STALE_WINDOW_S = 10.0         # 古さの基準（直近の最小オフセット）の窓
+HELLO_TIMEOUT_S = 10.0        # 接続直後〜hello / start までの各段階の期限
+START_TIMEOUT_S = 30.0
+PREFILL_TIMEOUT_S = 120.0     # nativeのプリフィル（実測 数十秒）
+RECORD_MAX_MB = 64            # --record-dir の上限（WAV+trace の合計）
+CLIP_LEVEL = 32000            # このレベル以上を飽和サンプルとみなす
+SATURATED_PCT = 5.0           # 1チャンクの飽和サンプル率がこれ以上なら「飽和」（発話とは数えない）
+VOICE_PEAK = 1000             # 飽和していないチャンクのピークがこれ以上なら「声あり」
 MAX_MSG = 1 << 20
 SPK_ACTIVE_PEAK = 200  # s16。ログの「発話中」判定用（プロトコル§7 C と同じ初期値）
 # native.py のメッセージ種別
@@ -174,6 +186,11 @@ class WebSocket:
     async def close(self) -> None:
         try:
             await self._send_frame(8, b"")
+            # 未読の受信データを残したまま閉じるとRSTで直前のerror等が相手に届かないので、少し読み捨ててから閉じる
+            end = time.monotonic() + 0.3
+            while time.monotonic() < end:
+                if not await asyncio.wait_for(self.reader.read(65536), max(0.01, end - time.monotonic())):
+                    break
         except Exception:
             pass
         self.writer.close()
@@ -202,14 +219,99 @@ class Native:
         self.writer.close()
 
 
+# ---------------------------------------------------------------- 録音・トレース
+
+class Recorder:
+    """検証用の録音。mic/spk WAV と trace CSV を、容量上限まで書く。上限超過・書込失敗で停止（セッションは継続）。"""
+
+    def __init__(self, directory: Path | None, max_mb: float):
+        self.max_bytes = int(max_mb * 1024 * 1024)
+        self.written = 0
+        self.wavs: dict[str, wave.Wave_write] = {}
+        self.trace = None
+        self.csv = None
+        self.t0 = time.perf_counter()
+        if directory is None:
+            return
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            for name in ("mic", "spk"):
+                w = wave.open(str(directory / f"{stamp}-{name}.wav"), "wb")
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
+                self.wavs[name] = w
+            self.trace = open(directory / f"{stamp}-trace.csv", "w", newline="")
+            self.csv = csv.writer(self.trace)
+            self.csv.writerow(["t_ms", "event", "idx", "peak", "clip_pct", "extra"])
+        except OSError as e:
+            log.error("recording disabled: %s", e)
+            self.close()
+
+    @property
+    def active(self) -> bool:
+        return bool(self.wavs)
+
+    def _account(self, n: int) -> bool:
+        self.written += n
+        if self.written > self.max_bytes:
+            log.warning("recording stopped: reached %d MB", self.max_bytes >> 20)
+            self.close()
+            return False
+        return True
+
+    def audio(self, name: str, pcm: bytes) -> None:
+        if name in self.wavs:
+            try:
+                self.wavs[name].writeframes(pcm)
+                self._account(len(pcm))
+            except (OSError, wave.Error) as e:
+                log.error("recording write failed: %s", e)
+                self.close()
+
+    def event(self, event: str, idx: int, peak: int, clip_pct: float = 0.0, extra: str = "") -> None:
+        if self.csv:
+            try:
+                self.csv.writerow([int(1000 * (time.perf_counter() - self.t0)), event, idx, peak, f"{clip_pct:.1f}", extra])
+                self._account(40)
+            except OSError as e:
+                log.error("trace write failed: %s", e)
+                self.close()
+
+    def close(self) -> None:
+        for w in self.wavs.values():
+            try:
+                w.close()
+            except Exception:
+                pass
+        self.wavs = {}
+        if self.trace:
+            try:
+                self.trace.close()
+            except Exception:
+                pass
+        self.trace = self.csv = None
+
+
+def clip_pct(pcm: bytes) -> float:
+    if not pcm:
+        return 0.0
+    return float((np.abs(np.frombuffer(pcm, dtype="<i2").astype(np.int32)) >= CLIP_LEVEL).mean() * 100)
+
+
 # ---------------------------------------------------------------- セッション
 
 class Relay:
-    def __init__(self, native_socket: str, language: str = "ja", mode: str = "full", record_dir: str | None = None):
+    def __init__(self, native_socket: str, language: str = "ja", mode: str = "full", record_dir: str | None = None,
+                 record_max_mb: float = RECORD_MAX_MB, hello_timeout: float = HELLO_TIMEOUT_S,
+                 start_timeout: float = START_TIMEOUT_S, prefill_timeout: float = PREFILL_TIMEOUT_S,
+                 mic_timeout: float = MIC_TIMEOUT_S, stale_sustain: float = STALE_SUSTAIN_S):
         self.record_dir = Path(record_dir) if record_dir else None
+        self.record_max_mb = record_max_mb
         self.native_socket = native_socket
         self.language = language
         self.mode = mode  # full=全二重 / mute=Haru発話中は端末が上りをミュート（エコー対策C）
+        self.hello_timeout, self.start_timeout, self.prefill_timeout = hello_timeout, start_timeout, prefill_timeout
+        self.mic_timeout, self.stale_sustain = mic_timeout, stale_sustain
         self._busy = asyncio.Lock()
 
     async def handle(self, reader, writer) -> None:
@@ -228,69 +330,131 @@ class Relay:
                 await self.session(ws)
             except WSClosed as e:
                 log.info("device disconnected: %s", e)
+            except asyncio.TimeoutError:
+                log.warning("session timeout")
             except Exception:
                 log.exception("session error")
             finally:
                 await ws.close()
                 log.info("session closed")
 
+    async def _next_json(self, inbox: "asyncio.Queue", timeout: float, what: str) -> dict[str, Any]:
+        """inboxから次のJSON制御メッセージ（期限つき）。pingには応答し、音声は読み捨てる。"""
+        deadline = time.perf_counter() + timeout
+        while True:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(what)
+            item = await asyncio.wait_for(inbox.get(), remaining)
+            if isinstance(item, Exception):
+                raise item
+            if isinstance(item, str):
+                try:
+                    return json.loads(item)
+                except ValueError:
+                    raise WSClosed(f"invalid json while waiting {what}")
+
     async def session(self, ws: WebSocket) -> None:
-        hello = json.loads(await ws.recv())
+        inbox: asyncio.Queue = asyncio.Queue()
+
+        async def pump() -> None:
+            try:
+                while True:
+                    await inbox.put(await ws.recv())
+            except WSClosed as e:
+                await inbox.put(e)
+
+        pump_task = asyncio.ensure_future(pump())
+        try:
+            await self._session(ws, inbox)
+        except asyncio.TimeoutError as e:
+            log.warning("timeout waiting for %s; releasing session", e)
+            try:
+                await ws.send(json.dumps({"t": "error", "code": "timeout", "message": str(e), "fatal": True}))
+            except Exception:
+                pass
+        finally:
+            pump_task.cancel()
+
+    async def _session(self, ws: WebSocket, inbox: "asyncio.Queue") -> None:
+        hello = await self._next_json(inbox, self.hello_timeout, "hello")
         if hello.get("t") != "hello" or hello.get("proto") != PROTO or RATE not in hello.get("rates", []):
             await ws.send(json.dumps({"t": "error", "code": "proto_mismatch", "message": "need proto 1 and 24000 Hz", "fatal": True}))
             return
         modes = hello.get("modes", ["full"])
         mode = self.mode if self.mode in modes else "full"
-        log.info("hello: device=%s fw=%s modes=%s", hello.get("device_id"), hello.get("fw"), modes)
+        log.info("hello: device=%s fw=%s modes=%s -> mode=%s", hello.get("device_id"), hello.get("fw"), modes, mode)
         await ws.send(json.dumps({
             "t": "config", "proto": PROTO, "session_id": int(time.time()), "sample_rate": RATE,
             "chunk_samples": CHUNK, "frame_samples": FRAME_SAMPLES, "jitter_ms": 150,
             "max_buf_ms": 400, "max_gap_ms": MAX_GAP_MS, "mode": mode,
         }))
-        start = json.loads(await ws.recv())
+        start = await self._next_json(inbox, self.start_timeout, "start")
         if start.get("t") != "start":
             await ws.send(json.dumps({"t": "error", "code": "proto_mismatch", "message": "start expected", "fatal": True}))
             return
         try:
-            native = await Native.connect(self.native_socket)
-        except OSError as e:
+            native = await asyncio.wait_for(Native.connect(self.native_socket), 5)
+        except (OSError, asyncio.TimeoutError) as e:
             await ws.send(json.dumps({"t": "error", "code": "model_error", "message": f"native server: {e}", "fatal": True}))
             return
         try:
-            await self.run(ws, native, start)
+            await self.run(ws, native, start, inbox)
         finally:
             native.close()
 
-    async def run(self, ws: WebSocket, native: Native, start: dict[str, Any]) -> None:
+    async def _prefill(self, ws: WebSocket, native: Native, inbox: "asyncio.Queue", request: dict[str, Any]) -> bool:
+        """nativeのSTART→HELLO（プリフィル完了）まで。端末の切断/stopを同時に監視し、期限を設ける。"""
+        await native.send(N_START, json.dumps(request).encode())
+
+        async def wait_native() -> bool:
+            while True:
+                kind, payload = await native.read()   # ASSETS/READYは読み捨て
+                if kind == N_HELLO:
+                    return True
+                if kind == N_ERROR:
+                    msg = json.loads(payload).get("message", "")
+                    await ws.send(json.dumps({"t": "error", "code": "prefill_failed", "message": msg, "fatal": True}))
+                    return False
+
+        async def watch_device() -> None:
+            while True:
+                item = await inbox.get()
+                if isinstance(item, Exception):
+                    raise item
+                if isinstance(item, str):
+                    j = json.loads(item)
+                    if j.get("t") == "stop":
+                        raise WSClosed("device stop during prefill")
+
+        tn, td = asyncio.ensure_future(wait_native()), asyncio.ensure_future(watch_device())
+        try:
+            done, _ = await asyncio.wait({tn, td}, timeout=self.prefill_timeout, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                raise asyncio.TimeoutError("native prefill")
+            if td in done:
+                td.result()   # WSClosed を送出
+            return tn.result()
+        finally:
+            tn.cancel(); td.cancel()
+
+    async def run(self, ws: WebSocket, native: Native, start: dict[str, Any], inbox: "asyncio.Queue") -> None:
         t_start = time.perf_counter()
         request: dict[str, Any] = {"language": start.get("language", self.language)}
         if start.get("card"):
             request["card"] = start["card"]
         if start.get("speak_first"):
             request["speak_first"] = True
-        await native.send(N_START, json.dumps(request).encode())
-        # プリフィル完了(HELLO)まで待つ。READY/ASSETSは読み捨て
-        while True:
-            kind, payload = await native.read()
-            if kind == N_HELLO:
-                break
-            if kind == N_ERROR:
-                msg = json.loads(payload).get("message", "")
-                await ws.send(json.dumps({"t": "error", "code": "prefill_failed", "message": msg, "fatal": True}))
-                return
+        if not await self._prefill(ws, native, inbox, request):
+            return
         prefill_ms = int(1000 * (time.perf_counter() - t_start))
         await ws.send(json.dumps({"t": "ready", "ok": True, "message": "", "prefill_ms": prefill_ms}))
         log.info("ready (prefill %d ms)", prefill_ms)
 
-        wavs: dict[str, wave.Wave_write] = {}
-        if self.record_dir:
-            self.record_dir.mkdir(parents=True, exist_ok=True)
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            for name in ("mic", "spk"):
-                w = wave.open(str(self.record_dir / f"{stamp}-{name}.wav"), "wb")
-                w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
-                wavs[name] = w
-        voice_on = False  # uplink() が nonlocal で更新
+        rec = Recorder(self.record_dir, self.record_max_mb)
+        rec.event("ready", 0, 0, 0.0, f"prefill_ms={prefill_ms}")
+        voice_on = False
+        sat_on = False
         state = {"spk_seq": 0, "spk_idx": 0, "spk_active": False, "mic_peak": 0, "frames": 0, "mic_chunks": 0}
         t_ready = time.perf_counter()
 
@@ -305,10 +469,11 @@ class Relay:
                 elif kind == N_FRAME:
                     idx, step_ms = struct.unpack("<If", payload[:8])
                     pcm = native_to_s16(payload[8:])
-                    active = peak_s16(pcm) >= SPK_ACTIVE_PEAK
+                    pk = peak_s16(pcm)
+                    active = pk >= SPK_ACTIVE_PEAK
+                    rec.audio("spk", pcm)
+                    rec.event("spk_frame", state["spk_idx"], pk, 0.0, f"frame={idx} step_ms={step_ms:.1f}")
                     chunks = split_frame(pcm)
-                    if "spk" in wavs:
-                        wavs["spk"].writeframes(pcm)
                     for i, c in enumerate(chunks):
                         flags = F_FRAME_END if i == len(chunks) - 1 else 0
                         await ws.send(pack_audio(KIND_SPK, flags, state["spk_seq"], state["spk_idx"], c))
@@ -316,25 +481,34 @@ class Relay:
                         state["spk_idx"] += len(c) // 2
                     state["frames"] += 1
                     state["spk_active"] = active
-                    # 割り込み確認用: Haruの出力フレームと、直近の入力ピークを並べて残す
-                    log.info("frame %d step=%.1fms spk_peak=%d%s mic_peak=%d", idx, step_ms, peak_s16(pcm),
+                    log.info("frame %d step=%.1fms spk_peak=%d%s mic_peak=%d", idx, step_ms, pk,
                              " [HARU SPEAKING]" if active else "", state["mic_peak"])
                     state["mic_peak"] = 0
 
         async def uplink() -> None:
-            nonlocal voice_on
+            nonlocal voice_on, sat_on
             expect_idx = None
             first_t = None
-            last_arrival = time.perf_counter()
-            min_off = None
+            offs: collections.deque = collections.deque()
+            last_valid = time.perf_counter()
+            stale_since = None
             while True:
+                # 有効なMICチャンクの最終受信時刻を基準にする（ping/stats等では延長しない）
+                remaining = self.mic_timeout - (time.perf_counter() - last_valid)
                 try:
-                    msg = await asyncio.wait_for(ws.recv(), MIC_TIMEOUT_S)
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    msg = await asyncio.wait_for(inbox.get(), remaining)
                 except asyncio.TimeoutError:
-                    await self.resync(ws, "no mic audio for 1s")
+                    await self.resync(ws, f"no valid mic audio for {self.mic_timeout:g}s")
                     raise WSClosed("mic timeout")
+                if isinstance(msg, Exception):
+                    raise msg
                 if isinstance(msg, str):
-                    j = json.loads(msg)
+                    try:
+                        j = json.loads(msg)
+                    except ValueError:
+                        continue
                     t = j.get("t")
                     if t == "ping":
                         await ws.send(json.dumps({"t": "pong", "ts": j.get("ts")}))
@@ -343,13 +517,13 @@ class Relay:
                     elif t in ("stop", "error"):
                         raise WSClosed(f"device {t}: {j.get('reason') or j.get('code')}")
                     continue
-                if len(msg) < 8 or msg[0] != KIND_MIC or (len(msg) - 8) % 2:
-                    continue
+                if len(msg) != 8 + CHUNK * 2 or msg[0] != KIND_MIC:
+                    continue   # 上りは固定長 chunk_samples（§2.1）。不正な長さは無効
                 _, flags, seq, idx = struct.unpack("<BBHI", msg[:8])
                 pcm = msg[8:]
                 n = len(pcm) // 2
                 now = time.perf_counter()
-                last_arrival = now
+                last_valid = now
                 # 欠落の補填 / resync
                 if expect_idx is not None and idx != expect_idx:
                     gap = (idx - expect_idx) & 0xFFFFFFFF
@@ -365,21 +539,36 @@ class Relay:
                 if first_t is None:
                     first_t = now - idx / RATE
                 off = now - (first_t + idx / RATE)
-                min_off = off if min_off is None else min(min_off * 0.999 + off * 0.001, off)
-                stale_ms = 1000 * (off - min(min_off, 0))
+                # 端末のクロックずれ（I2Sの実レート差）を吸収するため、直近10秒の最小オフセットを基準にする（§6.3）
+                offs.append((now, off))
+                while offs and now - offs[0][0] > STALE_WINDOW_S:
+                    offs.popleft()
+                stale_ms = 1000 * (off - min(o for _, o in offs))
                 if stale_ms > MAX_STALE_MS:
                     await self.resync(ws, f"stale {stale_ms:.0f}ms")
                     raise WSClosed("stale")
+                if stale_ms > STALE_SOFT_MS:   # 追いつきモード: 処理は続けるが、2秒続いたら再開始
+                    stale_since = stale_since or now
+                    if now - stale_since >= self.stale_sustain:
+                        await self.resync(ws, f"stale>{STALE_SOFT_MS}ms for {self.stale_sustain:g}s")
+                        raise WSClosed("stale sustained")
+                else:
+                    stale_since = None
+                await native.send(N_AUDIO, s16_to_native(pcm))   # ログ・記録は送信完了後
+                pk, clip = peak_s16(pcm), clip_pct(pcm)
                 state["mic_chunks"] += 1
-                state["mic_peak"] = max(state["mic_peak"], peak_s16(pcm))
-                if "mic" in wavs:
-                    wavs["mic"].writeframes(pcm)
-                # Haru発話中に端末の上りに音声があることのログ（開始時だけ出す）
-                voice = state["spk_active"] and peak_s16(pcm) >= SPK_ACTIVE_PEAK * 5 and not flags & F_MUTED
+                state["mic_peak"] = max(state["mic_peak"], pk)
+                rec.audio("mic", pcm)
+                rec.event("mic_sent", idx, pk, clip, f"flags={flags} spk_active={int(state['spk_active'])}")
+                saturated = clip >= SATURATED_PCT
+                if saturated and not sat_on:
+                    log.warning("mic SATURATED (peak=%d clip=%.0f%% idx=%d): feedback/echo or gain too high; not counted as voice", pk, clip, idx)
+                sat_on = saturated
+                # Haru発話中に、飽和していない上り音声がnativeへ渡ったこと（開始時だけ出す）
+                voice = state["spk_active"] and not saturated and pk >= VOICE_PEAK and not flags & F_MUTED
                 if voice and not voice_on:
-                    log.info("mic voice during Haru speech (peak=%d idx=%d)", peak_s16(pcm), idx)
+                    log.info("mic voice sent to native during Haru speech (peak=%d idx=%d)", pk, idx)
                 voice_on = voice
-                await native.send(N_AUDIO, s16_to_native(pcm))
 
         tasks = [asyncio.ensure_future(downlink()), asyncio.ensure_future(uplink())]
         try:
@@ -391,8 +580,7 @@ class Relay:
         finally:
             for t in tasks:
                 t.cancel()
-            for w in wavs.values():
-                w.close()
+            rec.close()
             log.info("session end: %d frames out, %d mic chunks in, %.1fs", state["frames"], state["mic_chunks"], time.perf_counter() - t_ready)
 
     async def resync(self, ws: WebSocket, reason: str) -> None:
@@ -404,7 +592,7 @@ class Relay:
 
 
 async def amain(args) -> None:
-    relay = Relay(args.native_socket, args.language, args.mode, args.record_dir)
+    relay = Relay(args.native_socket, args.language, args.mode, args.record_dir, args.record_max_mb)
     server = await asyncio.start_server(relay.handle, args.host, args.port)
     log.info("listening ws://%s:%d/audio (native %s)", args.host, args.port, args.native_socket)
     async with server:
@@ -417,7 +605,8 @@ def main() -> None:
     p.add_argument("--port", type=int, default=7900)
     p.add_argument("--native-socket", default="/tmp/haru.sock")
     p.add_argument("--language", default="ja")
-    p.add_argument("--record-dir", help="指定すると上り(mic)/下り(spk)を 24kHz mono WAV で保存する（検証用。音声が残るので扱いに注意）")
+    p.add_argument("--record-dir", help="指定すると上り(mic)/下り(spk)WAVとtrace CSVを保存する（検証用。音声が残るので扱いに注意）")
+    p.add_argument("--record-max-mb", type=float, default=RECORD_MAX_MB, help="録音の上限（セッションごと。超えたら録音だけ止める）")
     p.add_argument("--mode", choices=("full", "mute"), default="full", help="mute: エコー対策。Haru発話中は端末が上りをゼロにする")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")

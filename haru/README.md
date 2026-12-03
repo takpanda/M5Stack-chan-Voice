@@ -26,29 +26,51 @@ CoreS3-Lite ──ws://192.168.1.102:7900/audio (24kHz s16le, 800サンプル/�
      --model higurashi-ai/Haru-4B --quantize none --socket /tmp/haru.sock > /tmp/haru-native.log 2>&1 &
    ```
    ※ 102では BEE-654 起動分が `$TMPDIR/haru.sock`（`/var/folders/.../T/haru.sock`）にある。`--native-socket` をそれに合わせる。
-2. 中継を起動（Haruのvenvにはnumpyがある。追加インストール不要）:
+2. 中継を起動（Haruのvenvにはnumpyがある。追加インストール不要）。**基本コマンド**:
    ```bash
    cd ~/apps/m5stack-chan-voice/tools/haru-relay
    nohup ~/Haru/haru_mlx/.venv/bin/python relay.py --host 192.168.1.102 --port 7900 \
-     --native-socket /tmp/haru.sock [--mode mute] [--record-dir ~/apps/m5stack-chan-voice/haru-rec] > /tmp/haru-relay.log 2>&1 &
+     --native-socket /tmp/haru.sock > ~/apps/m5stack-chan-voice/logs/haru-relay.log 2>&1 &
+   echo $! > ~/apps/m5stack-chan-voice/logs/relay.pid
    ```
-   `--host` は実験用LANアドレスにバインドする（`0.0.0.0` は使わない。プロトコル§9）。認証・TLSなし。
-3. 端末の電源を入れる（またはタッチで再接続）。画面に `preparing...`（プリフィル数十秒）→ `listening` と出れば会話開始。起動順は不問（端末は2秒間隔で再接続する）。
+   **任意オプション**（基本コマンドに足す）: `--mode mute`（エコー対策。Haru発話中は端末が上りをゼロにする。割り込みは不可）、`--record-dir DIR`（mic/spk WAV と `*-trace.csv` を保存）、`--record-max-mb N`（録音の上限。既定64MB/セッション。超えたら録音だけ止まる）。
+   - 停止: `kill $(cat ~/apps/m5stack-chan-voice/logs/relay.pid)`。録音を止めるだけなら `--record-dir` なしで再起動。録音は音声が残るので、検証後に `DIR` を削除する。
+   - `--host` は実験用LANアドレスにバインドする（`0.0.0.0` は使わない）。認証・TLSなしの平文 `ws://` で、**信頼できる実験用LAN内に限る**（プロトコル§9。ルーターでポート7900を外部公開しない。共有LAN・ゲストWi-Fiでは使わない）。
+   - 中継の期限: `hello` 10秒、`start` 30秒、プリフィル120秒、有効なMICチャンクが1秒届かなければ `resync`（ping/stats では延長しない）。端末が切れる・タイムアウトすると唯一のセッション枠は解放され、次の端末が接続できる。
+3. 端末の電源を入れる（またはタッチで再接続）。画面に `preparing...`（プリフィル）→ `listening` と出れば会話開始。起動順は不問（端末は2秒間隔で再接続する）。
 
-再起動後の再現手順: 102 の再起動後は 1→2 を実行（自動起動は未設定）。端末は電源投入のみ（Wi-Fi情報は既存ファームのWiFiManagerと同じNVSに保存済み）。
+再起動後の再現手順: 102 の再起動後は 1→2 を実行（自動起動は未設定）。端末は電源投入のみ（Wi-Fi情報は既存ファームのWiFiManagerと同じNVSに保存済み）。2026-12-03 に 102 が再起動した後、この手順で再接続できることを確認した。
 
-## ビルドと焼き込み
+## ビルドと焼き込み（標準手順）
 
-- 端末ファームは Arduino 版と同じ PlatformIO 設定（platform `espressif32@7.0.1`、ライブラリは102の `cores3lite` で解決済みのバージョンに固定）。
-- 設定は `firmware/platformio.ini` の `-DHARU_RELAY_HOST/PORT`（中継のアドレス）、`-DHARU_SPK_VOL`（スピーカー音量。AW88298 reg0x0C。エコー対策で調整）。
-- ビルド: `cd haru/firmware && pio run -e cores3lite_haru`
-- 焼き込み（102にUSB接続、`/dev/cu.usbmodem31201`）: `pio run -e cores3lite_haru -t upload --upload-port /dev/cu.usbmodem31201`。
-  - 注意: 102はディスク空きが乏しく（検証時 約200MB）、M5GFXのビルドが `No space left on device` で失敗した。その場合は別のMacでビルドし、`bootloader.bin partitions.bin firmware.bin` を102へコピーして `esptool.py write_flash -z --flash_mode dio --flash_freq 80m --flash_size 16MB 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 firmware.bin`（**`--flash_mode dio`**。qioで書くとブートループになる）。
-- 既存の `cores3lite` 環境（`~/apps/m5stack-chan-voice/firmware/`）には変更を入れていない。元に戻す・戻す必要がある場合は `firmware/` を `pio run -e cores3lite -t upload` で焼き直す。変更前のバックアップは 102 の `~/apps/m5stack-chan-voice/firmware.bak-20261203/`（`src/` と `platformio.ini`）。
+- 端末ファームは Arduino 版と同じ PlatformIO 設定（platform `espressif32@7.0.1`、ライブラリは102の `cores3lite` で解決済みのバージョンに固定、`flash_mode = dio`）。
+- 設定は `firmware/platformio.ini` の `-DHARU_RELAY_HOST/PORT`（中継のアドレス）、`-DHARU_SPK_VOL`（スピーカー音量。AW88298 reg0x0C）、`-DHARU_MIC_GAIN`（ES7210 reg0x43/0x44）。
+- 102上で（USB接続、`/dev/cu.usbmodem31201`）:
+  ```bash
+  cd ~/apps/m5stack-chan-voice/firmware_haru
+  ~/Library/Python/3.9/bin/pio run -e cores3lite_haru -t upload --upload-port /dev/cu.usbmodem31201
+  ```
+  この手順でビルド・書き込み・起動を確認済み（2026-12-03、`dio`）。`qio` で書くとブートループになる。
+- 102のディスク空きが足りない場合（検証中に一時 約200MBまで逼迫し、M5GFXのビルドが `No space left on device` で失敗した）は、別のMacでビルドして転送する:
+  ```bash
+  pio run -e cores3lite_haru            # 別Mac。生成物: .pio/build/cores3lite_haru/{bootloader,partitions,firmware}.bin
+  B=~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin   # 別Macの PlatformIO パッケージ内
+  scp .pio/build/cores3lite_haru/{bootloader,partitions,firmware}.bin $B 192.168.1.102:/tmp/
+  ssh 192.168.1.102 'python3 ~/.platformio/packages/tool-esptoolpy/esptool.py --chip esp32s3 --port /dev/cu.usbmodem31201 --baud 921600 write_flash -z --flash_mode dio --flash_freq 80m --flash_size 16MB 0x0 /tmp/bootloader.bin 0x8000 /tmp/partitions.bin 0xe000 /tmp/boot_app0.bin 0x10000 /tmp/firmware.bin'
+  ```
+- 既存の `cores3lite` 環境（`~/apps/m5stack-chan-voice/firmware/`）には変更を入れていない（`src/` と `platformio.ini` はバックアップ `firmware.bak-20261203/` と同一。変更後に `pio run -e cores3lite` が成功することを102で確認済み）。戻す場合は `firmware/` で `pio run -e cores3lite -t upload`。
 
-## 確認項目（実機）
+## 実機での確認手順（人間が行う）
 
-1. 話しかけると Haru の日本語応答がスピーカーから鳴る（人間が確認）。
-2. 応答中に話しかけたとき、中継ログに `mic voice during Haru speech` が出る（Haruに音声が届いている）。各Haruフレームの行 `frame N ... [HARU SPEAKING] mic_peak=...` に入力ピークも出る。
-3. `--record-dir` で `*-mic.wav`（端末が拾った音）と `*-spk.wav`（Haruの出力）が保存される。エコーの有無はこの mic WAV で確認できる。
-4. 端末のシリアル（115200）に `mic_peak / spk_peak / buf / ur(underrun) / or(overrun) / rssi` が2秒ごとに出る。
+1. **応答が聞こえるか（mute）**: 中継を `--mode mute --record-dir ~/apps/m5stack-chan-voice/haru-rec` で起動 → 端末に話しかける → 日本語の応答がスピーカーから聞こえるか。
+2. **応答中の発話の到達（full）**: 中継を `--mode full --record-dir ...` で起動し、(a) 応答中に何も話さない、(b) 応答中に既知の短い言葉（例「ストップ」）を話す、を各30秒以上行い、それぞれ別の trace を取る（セッションごとに `*-trace.csv`）。
+   ```bash
+   python3 ~/apps/m5stack-chan-voice/tools/haru-relay/analyze.py ~/apps/m5stack-chan-voice/haru-rec/<日時>-trace.csv
+   ```
+   `analyze.py` は、端末がHaruの出力サンプル s を再生している間（上りの idx ≒ s + jitter×24）に nativeへ渡した上り音声を集計する。(b) で再生区間の「声あり（非飽和）」率やピークが (a) より増えれば、発話が届いている。飽和率が高い場合はハウリングで、発話の証拠にならない。`mic_sent` 行の時刻・idx と `*-mic.wav` を突き合わせて確認できる。
+3. 端末のシリアル（115200）に `mic_peak / spk_peak / buf / ur(underrun) / or(overrun) / rssi / mic_rate / qdrop` が2秒ごとに出る（`mic_rate` が約24000でなければI2Sがオーバーフローしている）。
+
+### 検証で分かったこと（2026-12-03、`full`）
+- 全二重でスピーカーをそのまま鳴らすと、Haruの発話中に端末のマイクへ音が回り込む（`analyze.py`: Haru発話中のマイクピーク中央値 約10700、無音中 約40。約1.8kHzのハウリング）。`mic_peak` が32768に張り付き、Haru が自分の声に反応して発話し続ける。
+- マイクゲイン（`0x1B`→`0x14`）とスピーカー音量（`0x40`→`0x30`）を下げても回り込みは残った。エコー対策なしの `full` は割り込み検証に使えず、`mute`（Haru発話中は上りをゼロ）か端末側AECが必要。
+- I2S DMA が小さい（6×160）と、RXオーバーフローで実効レートが約23.7kHzに落ちた。8×400 にして約24.0kHzになった。

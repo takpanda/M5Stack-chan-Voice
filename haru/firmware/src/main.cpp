@@ -18,6 +18,9 @@
 #ifndef HARU_RELAY_PORT
 #define HARU_RELAY_PORT 7900
 #endif
+#ifndef HARU_MIC_GAIN
+#define HARU_MIC_GAIN 0x1B
+#endif
 #ifndef HARU_SPK_VOL
 #define HARU_SPK_VOL 0x0064
 #endif
@@ -49,6 +52,11 @@ static int16_t* ring;
 static volatile int rHead = 0, rTail = 0, rCount = 0;  // rCount: サンプル数
 static SemaphoreHandle_t ringMx;
 static volatile bool frameEndSeen = false;
+static volatile bool resyncReq = false;            // 音声タスク→WSコールバック: 再同期の要求（リング操作は後者だけが行う）
+static bool discarding = false;                    // 途中フレームの末尾を読み捨て中（loop側のみ）
+static bool lastWasFrameEnd = true;                // 直前に受信したSPKメッセージが FRAME_END か（loop側のみ）
+static volatile uint32_t underrunStart = 0;        // 下りの途絶（アンダーラン）の開始時刻(ms)。0=途絶なし。stopStreaming()で必ず消す
+static volatile uint32_t resumeAt = 0;             // 再同期後の再生再開時刻(ms)。0=未確定
 static volatile bool playing = false;
 static volatile bool everPlayed = false;
 static volatile uint32_t tUp0 = 0;                 // 最初の上りサンプル生成時刻(ms)
@@ -64,8 +72,10 @@ static volatile bool micOverrunPending = false;
 // ---- 統計
 static volatile uint32_t stUnderrun = 0, stOverrun = 0, stUnderrunRunMs = 0, stMicPeak = 0, stSpkPeak = 0;
 static volatile int stBufMs = 0;
+static volatile uint32_t stQDrop = 0;             // 送信キュー満杯で破棄した上りチャンク数
 static volatile bool stalledFlag = false;
 static String statusLine = "boot";
+static String initError;
 static String caption;
 
 static void dbg(const char* fmt, ...) {
@@ -82,7 +92,7 @@ static void codecInit() {
   static const uint8_t d[][2] = {
     {0x00,0x41},{0x01,0x1f},{0x06,0x00},{0x07,0x20},{0x08,0x10},{0x09,0x30},{0x0A,0x30},
     {0x20,0x0a},{0x21,0x2a},{0x22,0x0a},{0x23,0x2a},{0x02,0xC1},{0x04,0x01},{0x05,0x00},{0x11,0x60},
-    {0x40,0x42},{0x41,0x70},{0x42,0x70},{0x43,0x1B},{0x44,0x1B},{0x45,0x00},{0x46,0x00},
+    {0x40,0x42},{0x41,0x70},{0x42,0x70},{0x43,HARU_MIC_GAIN},{0x44,HARU_MIC_GAIN},{0x45,0x00},{0x46,0x00},
     {0x47,0x00},{0x48,0x00},{0x49,0x00},{0x4A,0x00},{0x4B,0x00},{0x4C,0xFF},{0x01,0x14}};
   for (auto& x : d) es7210_w(x[0], x[1]);
   M5.In_I2C.bitOn(AW9523, 0x02, 0b00000100, 400000);   // スピーカーアンプ電源
@@ -104,8 +114,8 @@ static bool i2sInit() {
   c.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
   c.communication_format = I2S_COMM_FORMAT_STAND_I2S;
   c.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-  c.dma_buf_count = 6;
-  c.dma_buf_len = 160;            // フレーム単位。6×160=960フレーム=40ms
+  c.dma_buf_count = 8;
+  c.dma_buf_len = 400;            // フレーム単位。8×400=3200フレーム=133ms（RXオーバーフロー対策に余裕を持たせる）
   c.use_apll = false;
   c.tx_desc_auto_clear = true;
   c.fixed_mclk = RATE * 256;
@@ -138,7 +148,7 @@ static void ringPush(const int16_t* s, int n) {
 static void audioTask(void*) {
   static int16_t rx[CHUNK * 2], tx[CHUNK * 2], mono[CHUNK];
   static MicChunk mc;
-  int muteLeft = 0; uint32_t underrunStart = 0;
+  int muteLeft = 0;
   for (;;) {
     size_t got = 0;
     i2s_read(PORT, rx, sizeof rx, &got, portMAX_DELAY);
@@ -148,11 +158,17 @@ static void audioTask(void*) {
     uint32_t now = millis();
     if (streaming) {
       if (!playing) {
-        // 再生開始: フレーム0受信済み かつ t_up0 + jitter 経過（再同期時は jitter/2 以上溜まったら）
-        bool first = !everPlayed;
-        bool ok = first ? (frameEndSeen && now >= tUp0 + (uint32_t)jitterMs && rCount >= CHUNK)
-                        : (rCount >= (int)(jitterMs / 2) * RATE / 1000);   // 再同期: jitter/2 溜まったら再開
-        if (ok) { playing = true; everPlayed = true; dbg("play %s +%dms", first ? "start" : "resume", (int)(now - tUp0)); }
+        if (!everPlayed) {
+          // 会話開始: フレーム0受信済み かつ t_up0 + jitter 経過
+          if (frameEndSeen && now >= tUp0 + (uint32_t)jitterMs && rCount >= CHUNK) { playing = true; everPlayed = true; dbg("play start +%dms", (int)(now - tUp0)); }
+        } else if (resumeAt && now >= resumeAt && rCount >= CHUNK) {
+          // 再同期: 起点フレーム（先頭から全体受信）の FRAME_END から jitter/2 後に、そのフレームの先頭から再開
+          playing = true; resumeAt = 0; underrunStart = 0; stUnderrunRunMs = 0; dbg("play resume");
+        }
+        if (!playing && underrunStart) {   // 待機中も下りの途絶を計測する
+          stUnderrunRunMs = now - underrunStart;
+          if (stUnderrunRunMs >= 1000) stalledFlag = true;
+        }
       }
       if (playing) {
         xSemaphoreTake(ringMx, portMAX_DELAY);
@@ -162,11 +178,9 @@ static void audioTask(void*) {
         }
         xSemaphoreGive(ringMx);
         if (!have) {
-          stUnderrun++; playing = false;   // 再生停止→jitter/2 溜まるまで無音
-          if (!underrunStart) underrunStart = now;
-          stUnderrunRunMs = now - underrunStart;
-          if (stUnderrunRunMs >= 1000) stalledFlag = true;
-        } else { underrunStart = 0; stUnderrunRunMs = 0; }
+          stUnderrun++; playing = false; resyncReq = true;   // アンダーラン: 再生停止して再同期を要求
+          underrunStart = now; stUnderrunRunMs = 0;
+        }
       }
     }
     int sp = 0;
@@ -191,7 +205,7 @@ static void audioTask(void*) {
     uint32_t idx = micIdx; memcpy(mc.d + 4, &idx, 4);
     memcpy(mc.d + HDR, mono, CHUNK_BYTES);
     micIdx += CHUNK;
-    if (xQueueSend(micQ, &mc, 0) != pdTRUE) micOverrunPending = true;   // 滞留させず破棄（sample_idxが飛ぶ）
+    if (xQueueSend(micQ, &mc, 0) != pdTRUE) { micOverrunPending = true; stQDrop++; }   // 滞留させず破棄（sample_idxが飛ぶ）
   }
 }
 
@@ -206,7 +220,7 @@ static void sendHello() {
 }
 
 static void stopStreaming() {
-  streaming = false; playing = false; everPlayed = false; frameEndSeen = false; ringClear();
+  streaming = false; playing = false; everPlayed = false; frameEndSeen = false; resyncReq = false; discarding = false; lastWasFrameEnd = true; resumeAt = 0; underrunStart = 0; stUnderrunRunMs = 0; stalledFlag = false; ringClear();
   MicChunk tmp; while (xQueueReceive(micQ, &tmp, 0) == pdTRUE) {}
 }
 
@@ -243,8 +257,20 @@ static void onWs(WStype_t type, uint8_t* p, size_t n) {
     case WStype_TEXT: onText((const char*)p, n); break;
     case WStype_BIN:
       if (n > HDR && p[0] == KIND_SPK && streaming) {
+        bool fe = p[1] & F_FRAME_END;
+        if (resyncReq) {   // アンダーランからの再同期（§6.1）: バッファを空にし、途中フレームなら次のFRAME_ENDまで読み捨てる
+          resyncReq = false; ringClear(); frameEndSeen = false; resumeAt = 0;
+          discarding = !lastWasFrameEnd;
+          dbg("resync: discard_partial=%d", (int)discarding);
+        }
+        lastWasFrameEnd = fe;
+        if (discarding) { if (fe) discarding = false; break; }   // 途中フレームの末尾（FRAME_ENDを含む）は捨てる
         ringPush((const int16_t*)(p + HDR), (n - HDR) / 2);
-        if (p[1] & F_FRAME_END) frameEndSeen = true;
+        if (fe) {
+          frameEndSeen = true;
+          // 再同期中で、起点フレームの先頭から全体を受信した最初のFRAME_END → jitter/2 後に再生再開
+          if (everPlayed && !playing && !resumeAt) resumeAt = millis() + (uint32_t)jitterMs / 2;
+        }
       }
       break;
     default: break;
@@ -271,19 +297,27 @@ void setup() {
   M5.begin(cfg);
   M5.Display.setRotation(1);
   Serial.begin(115200);
+  initError = "";
   ring = (int16_t*)ps_malloc(RING_SAMPLES * sizeof(int16_t));
   ringMx = xSemaphoreCreateMutex();
   micQ = xQueueCreate(8, sizeof(MicChunk));
-  if (!ring || !ringMx || !micQ) { statusLine = "alloc fail"; dbg("alloc fail"); }
+  if (!ring || !ringMx || !micQ) initError = "alloc fail";
   statusLine = "wifi..."; drawStatus();
   WiFi.mode(WIFI_STA);
   WiFiManager wm;
   wm.autoConnect("M5Stack-chan-Voice");
   WiFi.setSleep(false);
   dbg("wifi %s", WiFi.status() == WL_CONNECTED ? "ok" : "ng");
-  codecInit();
-  if (!i2sInit()) { statusLine = "i2s fail"; }
-  else xTaskCreatePinnedToCore(audioTask, "audio", 8192, nullptr, 10, nullptr, 1);
+  if (initError.isEmpty()) {
+    codecInit();
+    if (!i2sInit()) initError = "i2s init fail";
+    else if (xTaskCreatePinnedToCore(audioTask, "audio", 8192, nullptr, 10, nullptr, 1) != pdPASS) initError = "audio task fail";
+  }
+  if (!initError.isEmpty()) {   // 初期化に失敗したら接続せず、理由を画面とシリアルに残す
+    statusLine = "INIT: " + initError; wantRun = false;
+    dbg("init failed: %s (not connecting)", initError.c_str());
+    return;
+  }
   ws.onEvent(onWs);
   ws.setReconnectInterval(2000);
   ws.enableHeartbeat(2000, 3000, 2);   // 2秒ごとにping、3秒×2回応答がなければ切断（≒6秒）
@@ -293,6 +327,7 @@ void setup() {
 
 void loop() {
   M5.update();
+  if (!initError.isEmpty()) { drawStatus(); delay(100); return; }   // 初期化失敗: 状態表示のみ
   ws.loop();
   // 上りキューを送信
   static MicChunk mc;
@@ -310,7 +345,9 @@ void loop() {
     JsonDocument s; s["t"] = "stats"; s["underrun"] = (uint32_t)stUnderrun; s["underrun_run_ms"] = (uint32_t)stUnderrunRunMs;
     s["overrun"] = (uint32_t)stOverrun; s["buf_ms"] = (int)stBufMs; s["rssi"] = WiFi.RSSI(); s["uptime_ms"] = millis();
     sendJson(s);
-    dbg("mic_peak=%u spk_peak=%u buf=%dms ur=%u or=%u rssi=%d", (unsigned)stMicPeak, (unsigned)stSpkPeak, (int)stBufMs, (unsigned)stUnderrun, (unsigned)stOverrun, WiFi.RSSI());
+    uint32_t el = millis() - tUp0;
+    dbg("mic_peak=%u spk_peak=%u buf=%dms ur=%u or=%u rssi=%d mic_rate=%u Hz qdrop=%u", (unsigned)stMicPeak, (unsigned)stSpkPeak, (int)stBufMs, (unsigned)stUnderrun, (unsigned)stOverrun, WiFi.RSSI(),
+        el ? (unsigned)((uint64_t)micIdx * 1000 / el) : 0u, (unsigned)stQDrop);
   }
   // タッチで停止/再開
   if (M5.Touch.getCount() > 0 && M5.Touch.getDetail().wasPressed()) {

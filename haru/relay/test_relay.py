@@ -32,19 +32,41 @@ class Client:
         self.ws = R.WebSocket(r, w)
 
     async def send_json(self, o):
-        self.w.write(mask_frame(1, json.dumps(o).encode()))
-        await self.w.drain()
+        try:
+            self.w.write(mask_frame(1, json.dumps(o).encode()))
+            await self.w.drain()
+        except ConnectionError:   # 中継が先に閉じた場合
+            pass
 
     async def send_bin(self, b):
-        self.w.write(mask_frame(2, b))
-        await self.w.drain()
+        try:
+            self.w.write(mask_frame(2, b))
+            await self.w.drain()
+        except ConnectionError:   # 中継がresync等で先に閉じた場合
+            pass
+
+    def watch_resync(self):
+        """バックグラウンドで resync エラーを待つ（送信失敗で受信バッファが失われるのを避ける）。"""
+        async def run():
+            try:
+                while True:
+                    m = await self.ws.recv()
+                    if isinstance(m, str) and json.loads(m).get("code") == "resync":
+                        return json.loads(m)
+            except R.WSClosed:
+                return None
+        return asyncio.ensure_future(run())
 
     async def recv(self):
         return await asyncio.wait_for(self.ws.recv(), 5)
 
 
+OPENED = []
+
+
 async def open_client(port):
     r, w = await asyncio.open_connection("127.0.0.1", port)
+    OPENED.append(w)
     w.write(b"GET /audio HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
             b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
     await w.drain()
@@ -78,6 +100,8 @@ class FakeNative:
                     self.audio.append(payload)
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
+        finally:
+            w.close()
 
 
 class Conversion(unittest.TestCase):
@@ -110,8 +134,12 @@ class Session(unittest.IsolatedAsyncioTestCase):
         self.port = self.server.sockets[0].getsockname()[1]
 
     async def asyncTearDown(self):
+        while OPENED:
+            OPENED.pop().close()
         self.server.close()
         self.nserver.close()
+        await self.server.wait_closed()
+        await asyncio.sleep(0.05)
 
     async def handshake(self, c):
         await c.send_json({"t": "hello", "proto": 1, "device_id": "t", "fw": "t", "rates": [24000], "modes": ["full"], "chunk_samples": 800})
@@ -173,9 +201,165 @@ class Session(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_audio_path_rejected(self):
         r, w = await asyncio.open_connection("127.0.0.1", self.port)
+        OPENED.append(w)
         w.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         await w.drain()
         self.assertIn(b"404", await r.readline())
+
+
+class SlowNative(FakeNative):
+    """STARTを受けてもHELLOを返さない（プリフィルが終わらない）native。"""
+
+    async def handle(self, r, w):
+        n = R.Native(r, w)
+        await n.send(R.N_ASSETS, b"{}")
+        await n.read()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            w.close()
+
+
+class Release(unittest.IsolatedAsyncioTestCase):
+    """各段階の期限・切断で唯一のセッション枠が解放され、次の端末が接続できること。"""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.sock = os.path.join(self.tmp, "n.sock")
+        self.servers = []
+
+    async def asyncTearDown(self):
+        while OPENED:
+            OPENED.pop().close()
+        for s in self.servers:
+            s.close()
+        await asyncio.sleep(0.05)
+
+    async def boot(self, native_cls=FakeNative, **kw):
+        self.native = native_cls(self.sock)
+        ns = await asyncio.start_unix_server(self.native.handle, path=self.sock)
+        relay = R.Relay(self.sock, **kw)
+        srv = await asyncio.start_server(relay.handle, "127.0.0.1", 0)
+        self.servers += [ns, srv]
+        return srv.sockets[0].getsockname()[1]
+
+    async def full_session_ok(self, port):
+        """新しい端末が busy にならず ready まで進めること。"""
+        c = await open_client(port)
+        await c.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        self.assertEqual(json.loads(await c.recv())["t"], "config")
+        await c.send_json({"t": "start"})
+        self.assertEqual(json.loads(await c.recv())["t"], "ready")
+        return c
+
+    async def test_hello_timeout_releases_slot(self):
+        port = await self.boot(hello_timeout=0.3)
+        c1 = await open_client(port)           # helloを送らない
+        msg = json.loads(await c1.recv())
+        self.assertEqual(msg["code"], "timeout")
+        await asyncio.sleep(0.1)
+        await self.full_session_ok(port)
+
+    async def test_start_timeout_releases_slot(self):
+        port = await self.boot(start_timeout=0.3)
+        c1 = await open_client(port)
+        await c1.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        await c1.recv()                         # config。startは送らない
+        self.assertEqual(json.loads(await c1.recv())["code"], "timeout")
+        await asyncio.sleep(0.1)
+        await self.full_session_ok(port)
+
+    async def test_prefill_timeout_releases_slot(self):
+        port = await self.boot(SlowNative, prefill_timeout=0.3)
+        c1 = await open_client(port)
+        await c1.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        await c1.recv()
+        await c1.send_json({"t": "start"})
+        self.assertEqual(json.loads(await c1.recv())["code"], "timeout")
+        await asyncio.sleep(0.1)
+        c2 = await open_client(port)            # busyではなくhelloを受け付ける
+        await c2.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        self.assertEqual(json.loads(await c2.recv())["t"], "config")
+
+    async def test_disconnect_during_prefill_releases_slot(self):
+        port = await self.boot(SlowNative, prefill_timeout=30)
+        c1 = await open_client(port)
+        await c1.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        await c1.recv()
+        await c1.send_json({"t": "start"})
+        await asyncio.sleep(0.2)
+        c1.w.close()                            # プリフィル中に切断
+        await asyncio.sleep(0.3)
+        c2 = await open_client(port)
+        await c2.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        self.assertEqual(json.loads(await c2.recv())["t"], "config")
+
+    async def test_control_messages_do_not_extend_mic_timeout(self):
+        port = await self.boot(mic_timeout=0.5)
+        c = await self.full_session_ok(port)
+        mic = bytes(1600)
+        w = c.watch_resync()
+        await c.send_bin(R.pack_audio(R.KIND_MIC, 0, 0, 0, mic))
+        for _ in range(8):                      # pingだけを続ける（有効なMICは来ない）
+            await c.send_json({"t": "ping", "ts": 1})
+            await asyncio.sleep(0.1)
+        got = await asyncio.wait_for(w, 5)
+        self.assertIsNotNone(got)
+        self.assertIn("no valid mic", got["message"])
+
+    async def test_invalid_length_mic_is_not_valid(self):
+        port = await self.boot(mic_timeout=0.5)
+        c = await self.full_session_ok(port)
+        w = c.watch_resync()
+        for i in range(8):                      # 長さ不正のバイナリだけ続ける
+            await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * 100, bytes(200)))
+            await asyncio.sleep(0.1)
+        self.assertIsNotNone(await asyncio.wait_for(w, 5))
+
+    async def test_sustained_moderate_stale_resyncs(self):
+        port = await self.boot(stale_sustain=0.4, mic_timeout=5)
+        c = await self.full_session_ok(port)
+        mic = bytes(1600)
+        # 実時間より遅れて届く（期待時刻に対し約300ms遅れ）上りを、基準を作った後に続ける
+        for i in range(10):
+            await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * 800, mic))
+            await asyncio.sleep(0.0333)
+        idx = 10 * 800
+        got = None
+        for k in range(60):
+            # 送信を意図的に間引き、idx の進み(33ms/チャンク)より壁時計を遅らせる → 古さ約300ms
+            await asyncio.sleep(0.0333 + 0.012)
+            await c.send_bin(R.pack_audio(R.KIND_MIC, 0, 10 + k, idx, mic))
+            idx += 800
+            try:
+                while True:
+                    m = await asyncio.wait_for(c.ws.recv(), 0.001)
+                    if isinstance(m, str) and json.loads(m).get("code") == "resync":
+                        got = json.loads(m)
+                        break
+            except asyncio.TimeoutError:
+                pass
+            if got:
+                break
+        self.assertIsNotNone(got)
+        self.assertIn("stale>200ms", got["message"])
+
+
+class RecorderTest(unittest.TestCase):
+    def test_cap_stops_recording(self):
+        d = tempfile.mkdtemp()
+        rec = R.Recorder(__import__("pathlib").Path(d), 0.001)   # 約1KB
+        rec.audio("mic", bytes(4000))
+        self.assertFalse(rec.active)
+        rec.audio("mic", bytes(4000))   # 停止後は何もしない（例外なし）
+        rec.event("x", 0, 0)
+        rec.close()
+
+    def test_disabled_when_unwritable(self):
+        rec = R.Recorder(__import__("pathlib").Path("/proc/nonexistent/x"), 1)
+        self.assertFalse(rec.active)
 
 
 if __name__ == "__main__":

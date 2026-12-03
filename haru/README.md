@@ -109,7 +109,7 @@ CoreS3-Lite ──ws://192.168.1.102:7900/audio (24kHz s16le, 800サンプル/�
 | 設定 | 既定 | relay.local.json | CLI |
 |---|---|---|---|
 | 累積発話の上限（秒。0で無効） | 15 | `max_unprompted_speech_s` | `--max-unprompted-speech` |
-| 声が連続してこの時間続いたら解除（ms） | 300 | `resume_voice_ms` | `--resume-voice-ms` |
+| 声が連続してこの時間続いたら解除（ms。0超。0は不可。マイク欠落を挟むと連続は途切れる） | 300 | `resume_voice_ms` | `--resume-voice-ms` |
 
 優先順位は CLI > `relay.local.json` > 既定。端末（START）からは変更できない。例:
 

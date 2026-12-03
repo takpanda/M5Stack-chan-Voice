@@ -629,6 +629,7 @@ class Relay:
                         await self.resync(ws, f"mic gap {gap * 1000 // RATE}ms")
                         raise WSClosed("mic gap")
                     await native.send(N_AUDIO, s16_to_native(bytes(gap * 2)))
+                    state["voice_run"] = 0   # 欠落をまたいだ声は「連続した発話」とみなさない
                     log.warning("mic gap %d samples filled with silence (flags=%d)", gap, flags)
                 expect_idx = (idx + n) & 0xFFFFFFFF
                 # 古さ: 最初の到着からの期待時刻との差。直近の最小オフセットで再基準化
@@ -677,7 +678,7 @@ class Relay:
                 voice_on = voice
                 # 安全装置のリセット: Haruが黙っている間の声だけを「ユーザーの発話」とみなす（再生中の回り込みでは戻さない）
                 state["voice_run"] = state["voice_run"] + 1 if (loud and not state["spk_active"]) else 0
-                if state["voice_run"] * CHUNK * 1000 / RATE >= self.resume_voice_ms and (state["unprompted_s"] or state["muted_by_guard"]):
+                if state["voice_run"] >= 1 and state["voice_run"] * CHUNK * 1000 / RATE >= self.resume_voice_ms and (state["unprompted_s"] or state["muted_by_guard"]):
                     if state["muted_by_guard"]:
                         log.info("speech guard released: user voice detected (peak=%d idx=%d)", pk, idx)
                         rec.event("speech_guard_release", idx, pk)
@@ -751,8 +752,8 @@ def resolve_output_gain(config: Path, cli_value: float | None = None) -> float:
     return gain
 
 
-def resolve_guard_setting(config: Path, key: str, cli_value: float | None, default: float) -> float:
-    """安全装置のしきい値（0以上の数値）。優先順位: CLI > relay.local.json > 既定。端末(START)からは変えられない。"""
+def resolve_guard_setting(config: Path, key: str, cli_value: float | None, default: float, allow_zero: bool = True) -> float:
+    """安全装置のしきい値（0以上の数値。allow_zero=False なら0超）。優先順位: CLI > relay.local.json > 既定。端末(START)からは変えられない。"""
     value = cli_value
     if value is None and config.exists():
         with config.open(encoding="utf-8") as handle:
@@ -764,6 +765,8 @@ def resolve_guard_setting(config: Path, key: str, cli_value: float | None, defau
         return default
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0.0 <= float(value) < float("inf")):
         raise ValueError(f"{key} must be a finite number >= 0")
+    if not allow_zero and float(value) <= 0:
+        raise ValueError(f"{key} must be > 0")
     return float(value)
 
 
@@ -794,7 +797,7 @@ def main() -> None:
     p.add_argument("--max-unprompted-speech", type=float, default=None,
                    help=f"ユーザーの声が無いままHaruが話した累積秒数の上限。超えたら再生を無音に置き換え、ユーザーが話すまで再開しない（0=無効。既定{MAX_UNPROMPTED_SPEECH_S:g}。未指定時はrelay.local.jsonの max_unprompted_speech_s）")
     p.add_argument("--resume-voice-ms", type=float, default=None,
-                   help=f"Haruが黙っている間に声がこの時間(ms)連続したら安全装置を戻す（既定{RESUME_VOICE_MS}。未指定時はrelay.local.jsonの resume_voice_ms）")
+                   help=f"Haruが黙っている間に声がこの時間(ms)連続したら安全装置を戻す（0超。声の判定が必須。既定{RESUME_VOICE_MS}。未指定時はrelay.local.jsonの resume_voice_ms）")
     args = p.parse_args()
     try:
         args.reference_path = resolve_reference(Path(__file__).with_name("relay.local.json"), args.reference_path)
@@ -807,7 +810,7 @@ def main() -> None:
     try:
         cfg = Path(__file__).with_name("relay.local.json")
         args.max_unprompted_speech = resolve_guard_setting(cfg, "max_unprompted_speech_s", args.max_unprompted_speech, MAX_UNPROMPTED_SPEECH_S)
-        args.resume_voice_ms = resolve_guard_setting(cfg, "resume_voice_ms", args.resume_voice_ms, RESUME_VOICE_MS)
+        args.resume_voice_ms = resolve_guard_setting(cfg, "resume_voice_ms", args.resume_voice_ms, RESUME_VOICE_MS, allow_zero=False)
     except (OSError, ValueError) as error:
         p.error(f"invalid speech guard setting: {error}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")

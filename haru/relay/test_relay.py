@@ -542,8 +542,8 @@ class ChattyNative(FakeNative):
             loud = 0
             while True:
                 kind, payload = await n.read()
-                loud += kind == R.N_AUDIO and np.abs(np.frombuffer(payload, dtype="<f4")).max() > 0.05
-                if loud >= 14:   # ユーザーの声が一定時間続いてから応答する
+                loud += kind == R.N_AUDIO
+                if loud >= 14:   # 上りが一定量届いてから応答する（内容は問わない。解除の可否は中継側の判定で決まる）
                     for i in range(self.answer_frames):
                         await n.send(R.N_FRAME, self._frame(100 + i))
                     break
@@ -626,6 +626,37 @@ class SpeechGuard(unittest.IsolatedAsyncioTestCase):
             await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * R.CHUNK, loud))
         peaks = await self.spk_frame_peaks(c, 3)   # ユーザーが話した後の応答は打ち切られない
         self.assertTrue(all(p > 0 for p in peaks), peaks)
+
+    async def cut_client(self, **kw):
+        port = await self.boot(native_cls=ChattyNative, mode="mute", max_unprompted_speech=1.0, **kw)
+        c = await self.ready_client(port)
+        await self.spk_frame_peaks(c, 20)   # 打ち切り済み
+        return c
+
+    async def test_silence_does_not_release_guard(self):
+        c = await self.cut_client(resume_voice_ms=0)
+        for i in range(30):
+            await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * R.CHUNK, bytes(R.CHUNK * 2)))
+        peaks = await self.spk_frame_peaks(c, 3)   # nativeは応答を出すが、解除されていないので無音のまま
+        self.assertEqual(peaks, [0, 0, 0])
+
+    async def test_voice_across_mic_gap_does_not_release_guard(self):
+        c = await self.cut_client(resume_voice_ms=300)
+        loud = (np.sin(np.arange(R.CHUNK) / 5.0) * 8000).astype("<i2").tobytes()
+        idx = 0
+        for n in (7, 7):   # 有音233ms + 欠落33ms + 有音233ms（各 <300ms）
+            for _ in range(n):
+                await c.send_bin(R.pack_audio(R.KIND_MIC, 0, idx, idx * R.CHUNK, loud)); idx += 1
+            idx += 1   # 1チャンク欠落
+        peaks = await self.spk_frame_peaks(c, 3)   # nativeは応答を出すが、解除されていないので無音のまま
+        self.assertEqual(peaks, [0, 0, 0])
+
+    def test_resume_voice_ms_must_be_positive(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / "relay.local.json"
+            with self.assertRaises(ValueError):
+                R.resolve_guard_setting(config, "resume_voice_ms", 0, 300.0, allow_zero=False)
+            self.assertEqual(R.resolve_guard_setting(config, "resume_voice_ms", 100, 300.0, allow_zero=False), 100.0)
 
     def test_resolve_guard_setting_precedence_and_validation(self):
         with tempfile.TemporaryDirectory() as root:

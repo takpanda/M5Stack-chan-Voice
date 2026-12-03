@@ -76,7 +76,26 @@ class EchoCancellerTest(unittest.TestCase):
             chunks = [np.abs(seg[i : i + CHUNK]).max() for i in range(0, len(seg) - CHUNK + 1, CHUNK)]
             self.assertTrue(all(c > 1000 for c in chunks), (nonlinear, chunks))   # 上りの検出閾値(1000)を超える
             # 同じ区間のエコーのみ（トーンなし）は小さいまま
-            self.assertLess(rms(out, 11, 12), 100)
+            self.assertLess(rms(out, 11, 12), rms(mic, 11, 12) / 10)   # -20dB 以上
+
+    def test_weak_tone_over_very_strong_echo_is_kept(self):
+        # マイクを3倍（強い回り込み）にし、ピーク1100の430Hzを5チャンク重ねる（BEE-658 再レビュー指摘）
+        ref, mic, _ = simulate(nonlinear=True)
+        mic = np.clip(mic.astype(int) * 3, -32768, 32767)
+        t = np.arange(5 * CHUNK) / RATE
+        tone = (1100 * np.sin(2 * np.pi * 430 * t)).astype(int)
+        a = 9 * RATE + 2 * CHUNK
+        base_out = run(ref, mic.astype(np.int16))
+        mic2 = mic.copy()
+        mic2[a : a + len(tone)] = np.clip(mic2[a : a + len(tone)] + tone, -32768, 32767)
+        out = run(ref, mic2.astype(np.int16))
+        seg = out[a : a + len(tone)].astype(float)
+        self.assertTrue(all(np.abs(seg[i : i + CHUNK]).max() > 300 for i in range(0, len(seg), CHUNK)))
+        # 入力由来の430Hz成分が出力に残る（振幅が入力の半分以上）
+        comp = abs((seg * np.exp(-2j * np.pi * 430 * t)).mean()) * 2
+        self.assertGreater(comp, 550)
+        # トーンなしの同区間と同じ入力は抑圧される
+        self.assertLess(float(np.abs(base_out[a : a + len(tone)]).max()), 150)
 
     def test_without_aec_echo_stays(self):
         ref, mic, _ = simulate()

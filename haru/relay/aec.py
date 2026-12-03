@@ -22,6 +22,8 @@ DEFAULT_PARTITIONS = 16         # 16 x 33ms = 533ms のエコー経路をカバ�
 PRE_MARGIN = CHUNK              # 参照を1チャンク分「早め」に取り、音響遅延の下限の不確かさを吸収する
 REF_KEEP = RATE * 4             # 参照の保持量（4秒）
 EPS = 1e-9
+SUPPRESS_MARGIN = 2.0          # 基準の何倍までを「エコーのみ」とみなすか
+BASE_RELAX = 1.002             # 通したチャンクごとに基準を緩める率（近端音声の最中は実質固定）
 
 
 class EchoCanceller:
@@ -31,7 +33,7 @@ class EchoCanceller:
         self.P = partitions
         self.mu = mu
         self.jitter_off = jitter_ms * RATE // 1000
-        self.suppress_ratio = suppress_ratio     # 残差エネルギー/推定エコーエネルギーがこれ未満（収束後の残留 約-30dB より緩い -17dB）ならエコーのみとみなす。近端音声が混ざると残差が大きくなり、この比を超えて通す
+        self.suppress_ratio = suppress_ratio     # 残差/推定エコーの上限（未収束時の初期基準。実測で下がる）
         self.suppress_floor = suppress_floor     # 抑圧時の最小ゲイン（0 = 完全に無音）
         self.ref_active = ref_active_peak
         self.W = np.zeros((self.P, self.B + 1), dtype=np.complex128)
@@ -40,6 +42,7 @@ class EchoCanceller:
         self.ref_base = 0                        # self.ref[0] の下りサンプルidx
         self.ref_end = 0                         # 次に積む下りidx
         self._gain = 1.0
+        self.base = suppress_ratio / SUPPRESS_MARGIN   # エコーのみの残差/推定エコー比の初期値（未収束）
 
     # ------------------------------------------------------------- 参照
     def push_ref(self, pcm: bytes, idx: int) -> None:
@@ -97,7 +100,16 @@ class EchoCanceller:
             self.W = np.fft.rfft(w, axis=1)
 
         # 残留エコー抑圧: 参照が鳴っていて、残差がマイク音に比べて十分小さい=エコーだけ、のとき絞る
-        echo_only = ref_peak >= self.ref_active and e_res < self.suppress_ratio * e_echo
+        # 判定の基準は固定値でなく、このセッションで実測した「エコーのみのときの残差/推定エコー比」(self.base)。
+        # 基準の SUPPRESS_MARGIN 倍（約+3dB）を超えて残差が増えたら、近端音声が混ざったとみなして通す
+        # （弱い近端音声は絶対値では残留エコーより小さくても、基準比では必ず増える）
+        ref_on = ref_peak >= self.ref_active and e_echo > 1e-6
+        r = e_res / e_echo if ref_on else None
+        echo_only = ref_on and r < SUPPRESS_MARGIN * self.base
+        if echo_only:
+            self.base = 0.95 * self.base + 0.05 * r        # 収束に合わせて基準が下がる（追従）
+        elif ref_on:
+            self.base = min(self.suppress_ratio, self.base * BASE_RELAX)   # 経路変化に備え、ゆっくり緩む
         # 保持（ホールド）は置かない: 近端音声の立ち上がりチャンクを落とさないため、判定はチャンクごと
         suppress = echo_only
         target = self.suppress_floor if suppress else 1.0

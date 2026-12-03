@@ -516,6 +516,40 @@ class ReferenceConfigTest(unittest.TestCase):
                 R.resolve_reference(config, "relative.flac")
 
 
+class OutputGainTest(unittest.TestCase):
+    def test_native_to_s16_applies_gain_to_peak(self):
+        # native_to_s16 は偶数番サンプル(index 0,2,..)だけ採用する。
+        # 入力 [1.0, -1.0, 0.5, -0.2] の偶数番は [1.0, 0.5]。
+        # gain=1.0 で max=32767(1.0→clip)、gain=0.75 で max≈24575。
+        x = np.array([1.0, -1.0, 0.5, -0.2], dtype="<f4")
+        full = np.frombuffer(R.native_to_s16(x.tobytes(), gain=1.0), dtype="<i2")
+        gained = np.frombuffer(R.native_to_s16(x.tobytes(), gain=0.75), dtype="<i2")
+        # 偶数番だけ拾うので長さ2
+        self.assertEqual(len(full), 2)
+        self.assertEqual(int(full.max()), 32767)
+        self.assertEqual(int(gained.max()), 24575)   # 32767 * 0.75 を整数へ
+        self.assertEqual(list(gained), [24575, 12287])   # 0.5*0.75=0.375 → *32767≈12287
+
+    def test_resolve_output_gain_precedence_and_validation(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / "relay.local.json"
+            # 未設定 → 1.0
+            self.assertEqual(R.resolve_output_gain(config), 1.0)
+            # json から読む
+            config.write_text(json.dumps({"output_gain": 0.8}))
+            self.assertEqual(R.resolve_output_gain(config), 0.8)
+            # CLI 優先（json を上書き）
+            self.assertEqual(R.resolve_output_gain(config, 0.75), 0.75)
+            # 異常値は ValueError（0 / 負 / 1超 / 文字列 / bool）
+            for bad in (0, -0.5, 1.5, "x", True):
+                with self.assertRaises(ValueError):
+                    R.resolve_output_gain(config, bad)
+            # json が非オブジェクト → ValueError
+            config.write_text("[1,2,3]")
+            with self.assertRaises(ValueError):
+                R.resolve_output_gain(config)
+
+
 class RecorderTest(unittest.TestCase):
     def test_chunk_pair_is_all_or_nothing(self):
         from pathlib import Path

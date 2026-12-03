@@ -540,7 +540,7 @@ class Relay:
         sat_on = False
         state = {"spk_seq": 0, "spk_idx": 0, "spk_active": False, "mic_peak": 0, "frames": 0, "mic_chunks": 0,
                  "unprompted_s": 0.0, "muted_by_guard": False, "voice_run": 0, "cuts": 0,
-                 "last_active_t": None, "interrupts": 0}
+                 "last_active_t": None, "interrupts": 0, "interrupted": False, "raw_active": False}
         t_ready = time.perf_counter()
 
         async def downlink() -> None:
@@ -556,6 +556,7 @@ class Relay:
                     pcm = native_to_s16(payload[8:], self.output_gain)
                     pk = peak_s16(pcm)
                     active = pk >= SPK_ACTIVE_PEAK
+                    state["raw_active"] = active   # 無音置換前の、Haruが実際に出している音の有無（interrupt後の応答境界の判定用）
                     if active and not state["muted_by_guard"]:
                         state["last_active_t"] = time.perf_counter()
                     if state["muted_by_guard"]:
@@ -594,7 +595,7 @@ class Relay:
             if state["muted_by_guard"] or lat is None or time.perf_counter() - lat > INTERRUPT_GRACE_S:
                 log.info("interrupt ignored (Haru is not speaking%s)", "; already muted" if state["muted_by_guard"] else "")
                 return
-            state["muted_by_guard"], state["spk_active"] = True, False
+            state["muted_by_guard"], state["spk_active"], state["interrupted"] = True, False, True
             state["interrupts"] += 1
             log.info("INTERRUPT: device tap; muting Haru playback until the user speaks")
             rec.event("interrupt", state["spk_idx"], 0, 0.0, "tap")
@@ -698,11 +699,12 @@ class Relay:
                 voice_on = voice
                 # 安全装置のリセット: Haruが黙っている間の声だけを「ユーザーの発話」とみなす（再生中の回り込みでは戻さない）
                 state["voice_run"] = state["voice_run"] + 1 if (loud and not state["spk_active"]) else 0
-                if state["voice_run"] >= 1 and state["voice_run"] * CHUNK * 1000 / RATE >= self.resume_voice_ms and (state["unprompted_s"] or state["muted_by_guard"]):
+                if state["voice_run"] >= 1 and state["voice_run"] * CHUNK * 1000 / RATE >= self.resume_voice_ms and (state["unprompted_s"] or state["muted_by_guard"]) \
+                        and not (state["interrupted"] and state["raw_active"]):   # interrupt後は、停止した応答が終わる（Haruが黙る）まで解除しない
                     if state["muted_by_guard"]:
                         log.info("speech guard released: user voice detected (peak=%d idx=%d)", pk, idx)
                         rec.event("speech_guard_release", idx, pk)
-                    state["unprompted_s"], state["muted_by_guard"] = 0.0, False
+                    state["unprompted_s"], state["muted_by_guard"], state["interrupted"] = 0.0, False, False
 
         tasks = [asyncio.ensure_future(downlink()), asyncio.ensure_future(uplink())]
         try:

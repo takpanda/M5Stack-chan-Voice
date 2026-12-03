@@ -62,6 +62,9 @@ SATURATED_PCT = 5.0           # 1チャンクの飽和サンプル率がこれ�
 VOICE_PEAK = 1000             # 飽和していないチャンクのピークがこれ以上なら「声あり」
 MAX_MSG = 1 << 20
 SPK_ACTIVE_PEAK = 200  # s16。ログの「発話中」判定用（プロトコル§7 C と同じ初期値）
+# Haruの自発発話の安全装置（BEE-665）。ユーザーの声が無いままHaruが話した累積秒数がこの値に達したら、再生を無音に置き換える
+MAX_UNPROMPTED_SPEECH_S = 15.0   # 0 で無効
+RESUME_VOICE_MS = 300            # 非発話中に声が連続してこの時間続いたら「ユーザーが話した」とみなし、カウントを戻して再生を再開
 # native.py のメッセージ種別
 N_AUDIO, N_START, N_PREPARE = 0x01, 0x02, 0x03
 N_HELLO, N_FRAME, N_TEXT, N_ASSETS, N_ERROR, N_READY = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
@@ -339,7 +342,8 @@ class Relay:
                  mic_timeout: float = MIC_TIMEOUT_S, stale_sustain: float = STALE_SUSTAIN_S,
                  send_timeout: float = SEND_TIMEOUT_S, inbox_max: int = INBOX_MAX, aec: bool = True,
                  aec_kwargs: dict[str, Any] | None = None, reference_path: str | None = None,
-                 output_gain: float = 1.0):
+                 output_gain: float = 1.0, max_unprompted_speech: float = MAX_UNPROMPTED_SPEECH_S,
+                 resume_voice_ms: float = RESUME_VOICE_MS):
         self.aec, self.aec_kwargs = aec, aec_kwargs or {}
         self.send_timeout, self.inbox_max = send_timeout, inbox_max
         self.record_dir = Path(record_dir) if record_dir else None
@@ -348,6 +352,7 @@ class Relay:
         self.language = language
         self.reference_path = reference_path
         self.output_gain = output_gain
+        self.max_unprompted_speech, self.resume_voice_ms = max_unprompted_speech, resume_voice_ms
         self.mode = mode  # full=全二重 / mute=Haru発話中は端末が上りをミュート（エコー対策C）
         self.hello_timeout, self.start_timeout, self.prefill_timeout = hello_timeout, start_timeout, prefill_timeout
         self.mic_timeout, self.stale_sustain = mic_timeout, stale_sustain
@@ -532,7 +537,8 @@ class Relay:
         rec.event("ready", 0, 0, 0.0, f"prefill_ms={prefill_ms}")
         voice_on = False
         sat_on = False
-        state = {"spk_seq": 0, "spk_idx": 0, "spk_active": False, "mic_peak": 0, "frames": 0, "mic_chunks": 0}
+        state = {"spk_seq": 0, "spk_idx": 0, "spk_active": False, "mic_peak": 0, "frames": 0, "mic_chunks": 0,
+                 "unprompted_s": 0.0, "muted_by_guard": False, "voice_run": 0, "cuts": 0}
         t_ready = time.perf_counter()
 
         async def downlink() -> None:
@@ -548,6 +554,17 @@ class Relay:
                     pcm = native_to_s16(payload[8:], self.output_gain)
                     pk = peak_s16(pcm)
                     active = pk >= SPK_ACTIVE_PEAK
+                    if state["muted_by_guard"]:
+                        pcm, pk, active = bytes(len(pcm)), 0, False   # 安全装置作動中: 拍（時間軸）は保ったまま無音を送る
+                    elif active and self.max_unprompted_speech > 0:
+                        state["unprompted_s"] += len(pcm) / 2 / RATE
+                        if state["unprompted_s"] >= self.max_unprompted_speech:
+                            state["muted_by_guard"] = True
+                            state["cuts"] += 1
+                            pcm, pk, active = bytes(len(pcm)), 0, False
+                            log.warning("SPEECH GUARD: Haru spoke %.1fs without user voice; muting playback until the user speaks",
+                                        self.max_unprompted_speech)
+                            rec.event("speech_guard_cut", state["spk_idx"], 0, 0.0, f"limit_s={self.max_unprompted_speech:g}")
                     rec.audio("spk", pcm)
                     rec.event("spk_frame", state["spk_idx"], pk, 0.0, f"frame={idx} step_ms={step_ms:.1f}")
                     chunks = split_frame(pcm)
@@ -612,6 +629,7 @@ class Relay:
                         await self.resync(ws, f"mic gap {gap * 1000 // RATE}ms")
                         raise WSClosed("mic gap")
                     await native.send(N_AUDIO, s16_to_native(bytes(gap * 2)))
+                    state["voice_run"] = 0   # 欠落をまたいだ声は「連続した発話」とみなさない
                     log.warning("mic gap %d samples filled with silence (flags=%d)", gap, flags)
                 expect_idx = (idx + n) & 0xFFFFFFFF
                 # 古さ: 最初の到着からの期待時刻との差。直近の最小オフセットで再基準化
@@ -653,10 +671,18 @@ class Relay:
                     log.warning("mic SATURATED (peak=%d clip=%.0f%% idx=%d): feedback/echo or gain too high; not counted as voice", pk, clip, idx)
                 sat_on = saturated
                 # Haru発話中に、飽和していない上り音声がnativeへ渡ったこと（開始時だけ出す）
-                voice = state["spk_active"] and not saturated and pk >= VOICE_PEAK and not flags & F_MUTED
+                loud = not saturated and pk >= VOICE_PEAK and not flags & F_MUTED
+                voice = state["spk_active"] and loud
                 if voice and not voice_on:
                     log.info("mic voice sent to native during Haru speech (peak=%d idx=%d)", pk, idx)
                 voice_on = voice
+                # 安全装置のリセット: Haruが黙っている間の声だけを「ユーザーの発話」とみなす（再生中の回り込みでは戻さない）
+                state["voice_run"] = state["voice_run"] + 1 if (loud and not state["spk_active"]) else 0
+                if state["voice_run"] >= 1 and state["voice_run"] * CHUNK * 1000 / RATE >= self.resume_voice_ms and (state["unprompted_s"] or state["muted_by_guard"]):
+                    if state["muted_by_guard"]:
+                        log.info("speech guard released: user voice detected (peak=%d idx=%d)", pk, idx)
+                        rec.event("speech_guard_release", idx, pk)
+                    state["unprompted_s"], state["muted_by_guard"] = 0.0, False
 
         tasks = [asyncio.ensure_future(downlink()), asyncio.ensure_future(uplink())]
         try:
@@ -669,7 +695,8 @@ class Relay:
             for t in tasks:
                 t.cancel()
             rec.close()
-            log.info("session end: %d frames out, %d mic chunks in, %.1fs", state["frames"], state["mic_chunks"], time.perf_counter() - t_ready)
+            log.info("session end: %d frames out, %d mic chunks in, %.1fs, speech guard cuts %d", state["frames"], state["mic_chunks"],
+                     time.perf_counter() - t_ready, state["cuts"])
 
     async def resync(self, ws: WebSocket, reason: str) -> None:
         log.warning("resync: %s", reason)
@@ -725,9 +752,28 @@ def resolve_output_gain(config: Path, cli_value: float | None = None) -> float:
     return gain
 
 
+def resolve_guard_setting(config: Path, key: str, cli_value: float | None, default: float, allow_zero: bool = True) -> float:
+    """安全装置のしきい値（0以上の数値。allow_zero=False なら0超）。優先順位: CLI > relay.local.json > 既定。端末(START)からは変えられない。"""
+    value = cli_value
+    if value is None and config.exists():
+        with config.open(encoding="utf-8") as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError("relay.local.json must contain a JSON object")
+        value = data.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0.0 <= float(value) < float("inf")):
+        raise ValueError(f"{key} must be a finite number >= 0")
+    if not allow_zero and float(value) <= 0:
+        raise ValueError(f"{key} must be > 0")
+    return float(value)
+
+
 async def amain(args) -> None:
     relay = Relay(args.native_socket, args.language, args.mode, args.record_dir, args.record_max_mb,
-                  aec=not args.no_aec, reference_path=args.reference_path, output_gain=args.output_gain)
+                  aec=not args.no_aec, reference_path=args.reference_path, output_gain=args.output_gain,
+                  max_unprompted_speech=args.max_unprompted_speech, resume_voice_ms=args.resume_voice_ms)
     server = await asyncio.start_server(relay.handle, args.host, args.port)
     log.info("listening ws://%s:%d/audio (native %s)", args.host, args.port, args.native_socket)
     async with server:
@@ -748,6 +794,10 @@ def main() -> None:
     p.add_argument("--reference-path", help="Mac上の参照音声ファイル（絶対パス。未指定時はrelay.local.json）")
     p.add_argument("--output-gain", type=float, default=None,
                    help="出力ゲイン係数（0超〜1.0以下。1.0=そのまま、0.75で約-2.5dB。未指定時はrelay.local.json）")
+    p.add_argument("--max-unprompted-speech", type=float, default=None,
+                   help=f"ユーザーの声が無いままHaruが話した累積秒数の上限。超えたら再生を無音に置き換え、ユーザーが話すまで再開しない（0=無効。既定{MAX_UNPROMPTED_SPEECH_S:g}。未指定時はrelay.local.jsonの max_unprompted_speech_s）")
+    p.add_argument("--resume-voice-ms", type=float, default=None,
+                   help=f"Haruが黙っている間に声がこの時間(ms)連続したら安全装置を戻す（0超。声の判定が必須。既定{RESUME_VOICE_MS}。未指定時はrelay.local.jsonの resume_voice_ms）")
     args = p.parse_args()
     try:
         args.reference_path = resolve_reference(Path(__file__).with_name("relay.local.json"), args.reference_path)
@@ -757,6 +807,12 @@ def main() -> None:
         args.output_gain = resolve_output_gain(Path(__file__).with_name("relay.local.json"), args.output_gain)
     except (OSError, ValueError) as error:
         p.error(f"invalid output gain: {error}")
+    try:
+        cfg = Path(__file__).with_name("relay.local.json")
+        args.max_unprompted_speech = resolve_guard_setting(cfg, "max_unprompted_speech_s", args.max_unprompted_speech, MAX_UNPROMPTED_SPEECH_S)
+        args.resume_voice_ms = resolve_guard_setting(cfg, "resume_voice_ms", args.resume_voice_ms, RESUME_VOICE_MS, allow_zero=False)
+    except (OSError, ValueError) as error:
+        p.error(f"invalid speech guard setting: {error}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
     try:
         asyncio.run(amain(args))

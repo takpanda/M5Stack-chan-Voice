@@ -8,6 +8,7 @@ import os
 import struct
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -147,6 +148,15 @@ class Session(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((cfg["t"], cfg["sample_rate"], cfg["chunk_samples"]), ("config", 24000, 800))
         await c.send_json({"t": "start", "language": "ja"})
 
+    async def test_host_reference_sent_and_device_value_ignored(self):
+        self.relay.reference_path = "/host/approved/ja.flac"
+        c = await open_client(self.port)
+        await c.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+        self.assertEqual(json.loads(await c.recv())["t"], "config")
+        await c.send_json({"t": "start", "language": "ja", "reference_path": "/ignored.flac"})
+        self.assertTrue(json.loads(await c.recv())["ok"])
+        self.assertEqual(self.native.started["reference_path"], "/host/approved/ja.flac")
+
     async def test_full_flow(self):
         c = await open_client(self.port)
         await self.handshake(c)
@@ -167,6 +177,7 @@ class Session(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.native.audio), 3)
         self.assertEqual(len(self.native.audio[0]), 800 * 2 * 4)
         self.assertEqual(self.native.started["language"], "ja")
+        self.assertNotIn("reference_path", self.native.started)
 
     async def _mic_to_native(self, relay_kwargs, rec_dir=None):
         self.relay.aec = relay_kwargs
@@ -484,6 +495,25 @@ class Backpressure(Release):
         c2 = await open_client(c2_port)
         await c2.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})   # muteに非対応
         self.assertEqual(json.loads(await c2.recv())["code"], "proto_mismatch")
+
+
+class ReferenceConfigTest(unittest.TestCase):
+    def test_persistent_file_cli_precedence_and_invalid_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            config = folder / "relay.local.json"
+            self.assertIsNone(R.resolve_reference(config))
+            voice = folder / "ja.flac"
+            alternate = folder / "alternate.flac"
+            voice.write_bytes(b"fixture")
+            alternate.write_bytes(b"fixture")
+            config.write_text(json.dumps({"reference_path": str(voice)}))
+            self.assertEqual(R.resolve_reference(config), str(voice.resolve()))
+            self.assertEqual(R.resolve_reference(config, str(alternate)), str(alternate.resolve()))
+            with self.assertRaises(ValueError):
+                R.resolve_reference(config, str(folder / "missing.flac"))
+            with self.assertRaises(ValueError):
+                R.resolve_reference(config, "relative.flac")
 
 
 class RecorderTest(unittest.TestCase):

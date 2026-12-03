@@ -518,6 +518,129 @@ class Backpressure(Release):
         self.assertEqual(json.loads(await c2.recv())["code"], "proto_mismatch")
 
 
+class ChattyNative(FakeNative):
+    """ユーザーが話さなくても、フレームを連続で出し続ける偽native（Haruの自発発話の再現）。
+    frames 個の発話を出した後、上りに大きな音声が来たら、もう1回 answer_frames 個の発話を出す。"""
+    frames = 20
+    answer_frames = 3
+
+    @staticmethod
+    def _frame(i):
+        up = np.repeat((np.arange(3200) % 1000 / 1000.0 * 0.5).astype("<f4"), 2)
+        return struct.pack("<If", i, 50.0) + up.tobytes()
+
+    async def handle(self, r, w):
+        n = R.Native(r, w)
+        await n.send(R.N_ASSETS, b"{}")
+        kind, payload = await n.read()
+        self.started = json.loads(payload)
+        await n.send(R.N_HELLO, b"{}")
+        try:
+            for i in range(self.frames):
+                await n.send(R.N_FRAME, self._frame(i))
+                await asyncio.sleep(0.005)
+            loud = 0
+            while True:
+                kind, payload = await n.read()
+                loud += kind == R.N_AUDIO and np.abs(np.frombuffer(payload, dtype="<f4")).max() > 0.05
+                if loud >= 14:   # ユーザーの声が一定時間続いてから応答する
+                    for i in range(self.answer_frames):
+                        await n.send(R.N_FRAME, self._frame(100 + i))
+                    break
+            while True:
+                await n.read()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            w.close()
+
+
+class SpeechGuard(unittest.IsolatedAsyncioTestCase):
+    """BEE-665: ユーザーの声が無いままHaruが話し続けたら再生を打ち切り、ユーザーが話すまで再開しない。"""
+
+    async def asyncSetUp(self):
+        self.sock = os.path.join(tempfile.mkdtemp(), "n.sock")
+        self.servers = []
+
+    async def asyncTearDown(self):
+        while OPENED:
+            OPENED.pop().close()
+        for s in self.servers:
+            s.close()
+        await asyncio.sleep(0.05)
+
+    async def boot(self, native_cls=ChattyNative, **kw):
+        self.native = native_cls(self.sock)
+        ns = await asyncio.start_unix_server(self.native.handle, path=self.sock)
+        srv = await asyncio.start_server(R.Relay(self.sock, **kw).handle, "127.0.0.1", 0)
+        self.servers += [ns, srv]
+        return srv.sockets[0].getsockname()[1]
+
+    async def ready_client(self, port):
+        c = await open_client(port)
+        await c.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["mute"]})
+        self.assertEqual(json.loads(await c.recv())["t"], "config")
+        await c.send_json({"t": "start"})
+        self.assertEqual(json.loads(await c.recv())["t"], "ready")
+        return c
+
+    async def spk_frame_peaks(self, c, n_frames):
+        """下りのPCMを1フレーム(4チャンク)ずつ、ピークで返す。"""
+        peaks, cur = [], []
+        while len(peaks) < n_frames:
+            m = await c.recv()
+            if isinstance(m, bytes) and m[0] == R.KIND_SPK:
+                cur.append(int(np.abs(np.frombuffer(m[8:], dtype="<i2")).max()))
+                if len(cur) == 4:
+                    peaks.append(max(cur)); cur = []
+        return peaks
+
+    async def test_unprompted_speech_is_cut_at_limit(self):
+        port = await self.boot(mode="mute", max_unprompted_speech=1.0)   # 1.0s = 7.5フレーム
+        c = await self.ready_client(port)
+        peaks = await self.spk_frame_peaks(c, 20)
+        audible = [p > 0 for p in peaks]
+        self.assertTrue(all(audible[:7]), peaks)          # 上限までは通す
+        self.assertFalse(any(audible[7:]), peaks)         # 上限に達したフレーム以降はすべて無音（再開しない）
+
+    async def test_normal_length_answer_is_not_cut(self):
+        ChattyNative.frames = 10   # 1.33s の発話に対して上限 3s
+        try:
+            port = await self.boot(native_cls=ChattyNative, mode="mute", max_unprompted_speech=3.0)
+            c = await self.ready_client(port)
+            self.assertTrue(all(p > 0 for p in await self.spk_frame_peaks(c, 10)))
+        finally:
+            ChattyNative.frames = 20
+
+    async def test_disabled_with_zero(self):
+        port = await self.boot(native_cls=ChattyNative, mode="mute", max_unprompted_speech=0)
+        c = await self.ready_client(port)
+        self.assertTrue(all(p > 0 for p in await self.spk_frame_peaks(c, 20)))
+
+    async def test_user_voice_releases_guard(self):
+        port = await self.boot(native_cls=ChattyNative, mode="mute", max_unprompted_speech=1.0, resume_voice_ms=300)
+        c = await self.ready_client(port)
+        self.assertFalse(any(p > 0 for p in (await self.spk_frame_peaks(c, 20))[8:]))   # 打ち切り済み
+        loud = (np.sin(np.arange(R.CHUNK) / 5.0) * 8000).astype("<i2").tobytes()
+        for i in range(15):   # 500ms の声（Haruは無音中なので、非発話中の声として数える）
+            await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * R.CHUNK, loud))
+        peaks = await self.spk_frame_peaks(c, 3)   # ユーザーが話した後の応答は打ち切られない
+        self.assertTrue(all(p > 0 for p in peaks), peaks)
+
+    def test_resolve_guard_setting_precedence_and_validation(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / "relay.local.json"
+            f = lambda cli=None: R.resolve_guard_setting(config, "max_unprompted_speech_s", cli, 15.0)
+            self.assertEqual(f(), 15.0)
+            config.write_text(json.dumps({"max_unprompted_speech_s": 8}))
+            self.assertEqual(f(), 8.0)
+            self.assertEqual(f(20), 20.0)
+            self.assertEqual(f(0), 0.0)
+            for bad in (-1, "10", True, None.__class__):
+                with self.assertRaises(ValueError):
+                    f(bad) if bad is not None.__class__ else R.resolve_guard_setting(config, "x", float("inf"), 1.0)
+
+
 class ReferenceConfigTest(unittest.TestCase):
     def test_persistent_file_cli_precedence_and_invalid_path(self):
         with tempfile.TemporaryDirectory() as root:

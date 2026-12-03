@@ -295,6 +295,27 @@ class Release(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(await c.recv())["t"], "ready")
         return c
 
+    async def test_output_gain_applied_to_ws_pcm(self):
+        """送信時にゲインを渡し忘れると検出できるよう、WebSocket受信PCMのピークで検証する。"""
+        async def peak(gain):
+            port = await self.boot(output_gain=gain)
+            c = await open_client(port)
+            await c.send_json({"t": "hello", "proto": 1, "rates": [24000], "modes": ["full"]})
+            await c.recv()
+            await c.send_json({"t": "start"})
+            self.assertEqual(json.loads(await c.recv())["t"], "ready")
+            chunks = []
+            while len(chunks) < 4:
+                m = await c.recv()
+                if isinstance(m, bytes):
+                    chunks.append(np.frombuffer(m[8:], dtype="<i2"))
+            return int(np.abs(np.concatenate(chunks)).max())
+
+        full = await peak(1.0)
+        gained = await peak(0.75)
+        self.assertGreater(full, 0)
+        self.assertAlmostEqual(gained / full, 0.75, delta=0.01)
+
     async def test_hello_timeout_releases_slot(self):
         port = await self.boot(hello_timeout=0.3)
         c1 = await open_client(port)           # helloを送らない

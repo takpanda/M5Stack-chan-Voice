@@ -747,7 +747,7 @@ def main() -> None:
     p.add_argument("--no-aec", action="store_true", help="full で中継側エコー抑圧（aec.py）を使わない（抑圧前の比較用）")
     p.add_argument("--reference-path", help="Mac上の参照音声ファイル（絶対パス。未指定時はrelay.local.json）")
     p.add_argument("--output-gain", type=float, default=None,
-                   help="出力ゲイン係数（0超。1.0=そのまま、0.75で約-2.5dB。未指定時はrelay.local.json）")
+                   help="出力ゲイン係数（0超〜1.0以下。1.0=そのまま、0.75で約-2.5dB。未指定時はrelay.local.json）")
     args = p.parse_args()
     try:
         args.reference_path = resolve_reference(Path(__file__).with_name("relay.local.json"), args.reference_path)

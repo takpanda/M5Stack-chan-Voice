@@ -4,6 +4,7 @@
 """
 import asyncio
 import json
+import time
 import os
 import struct
 import tempfile
@@ -680,6 +681,7 @@ class PacedNative(ChattyNative):
     pace = 0.04
     restart_delay = 0.3
     gap = None                  # (開始, 終了) フレーム番号: 旧応答の途中に入れる無音の間
+    no_hello = False            # 作り直し後の接続でHELLOを返さない（プリフィルが終わらない native）
 
     def __init__(self, path):
         super().__init__(path)
@@ -687,6 +689,8 @@ class PacedNative(ChattyNative):
         self.old_closed = asyncio.Event()
         self.early_audio = 0    # 作り直し後の接続で、HELLO前に届いた上りチャンク数（0であるべき）
         self.audio2 = 0
+        self.audio2_peaks = []  # 作り直し後の接続が受けた上りチャンクのピーク（順序確認用）
+        self.conn2_closed = asyncio.Event()
 
     @staticmethod
     def _silent(i):
@@ -723,10 +727,14 @@ class PacedNative(ChattyNative):
                     if not hello_sent:
                         self.early_audio += 1
                     self.audio2 += 1
+                    self.audio2_peaks.append(float(np.abs(np.frombuffer(_, dtype="<f4")).max()))
 
         reader = asyncio.ensure_future(drain())
         try:
             await asyncio.sleep(self.restart_delay)   # プリフィル
+            if self.no_hello:
+                await reader   # HELLOを返さない。中継が接続を閉じる（EOF）まで待つ
+                return
             await n.send(R.N_HELLO, b"{}")
             hello_sent = True
             while self.audio2 < 5:
@@ -744,6 +752,7 @@ class PacedNative(ChattyNative):
         finally:
             reader.cancel()
             w.close()
+            self.conn2_closed.set()
 
 
 class QuietNative(FakeNative):
@@ -816,6 +825,78 @@ class Interrupt(SpeechGuard):
         peaks = await self.interrupt_and_collect(restart_delay=1.0)
         first_new = next(i for i, p in enumerate(peaks) if 5000 < p < 8000)
         self.assertTrue(all(p == 0 for p in peaks[3:first_new]), peaks)   # プリフィル中は無音（旧応答も新応答も出ない）
+
+    async def test_user_speech_right_after_tap_is_held_and_delivered_in_order(self):
+        # プリフィル(0.8秒)中に約467ms話し、その後は無音。保持した有音入力が、準備完了後に先頭から新nativeへ届く
+        await self.interrupt_and_collect(loud_chunks=14, restart_delay=0.8)
+        peaks = self.native.audio2_peaks
+        self.assertEqual(self.native.early_audio, 0)
+        voiced = [i for i, p in enumerate(peaks) if p > 0.05]
+        self.assertGreaterEqual(len(voiced), 10, peaks)
+        self.assertEqual(voiced, list(range(voiced[0], voiced[0] + len(voiced))), peaks)   # 連続（順序・欠落なし）
+        self.assertLess(voiced[0], 3, peaks)                                               # 先頭付近から届く（古い方から捨てられていない）
+
+    async def test_device_keeps_receiving_silent_frames_during_restart(self):
+        # 1秒を超えるプリフィルの間も、下りの無音フレームが途切れない（端末が stalled で再接続しない）。WebSocketは維持される
+        PacedNative.restart_delay = 1.6
+        try:
+            port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0)
+            c = await self.ready_client(port)
+            await self.spk_frame_peaks(c, 2)
+            await c.send_json({"t": "interrupt"})
+            t = self.mic_feeder(c)
+            stamps, ends, new_seen = [], 0, False
+            try:
+                while not new_seen:
+                    m = await c.recv()
+                    if isinstance(m, str):
+                        self.assertNotEqual(json.loads(m).get("t"), "error")
+                    elif m[0] == R.KIND_SPK:
+                        stamps.append(time.monotonic())
+                        ends += bool(m[1] & R.F_FRAME_END)
+                        new_seen = 5000 < int(np.abs(np.frombuffer(m[8:], dtype="<i2")).max()) < 8000
+            finally:
+                t.cancel()
+            during = stamps[8:]   # 先頭は旧応答の送信中だった分
+            self.assertGreater(len(during), 20)
+            self.assertLess(max(b - a for a, b in zip(during, during[1:])), 0.5)   # 下りが0.5秒以上途切れない
+            self.assertGreater(ends, 10)
+        finally:
+            PacedNative.restart_delay = 0.3
+
+    async def test_restart_prefill_timeout_releases_new_connection(self):
+        PacedNative.no_hello = True
+        try:
+            port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0, prefill_timeout=0.3)
+            c = await self.ready_client(port)
+            await self.spk_frame_peaks(c, 2)
+            await c.send_json({"t": "interrupt"})
+            t = self.mic_feeder(c)
+            try:
+                err = None
+                while err is None:
+                    m = await c.recv()
+                    if isinstance(m, str) and json.loads(m).get("t") == "error":
+                        err = json.loads(m)
+            finally:
+                t.cancel()
+            self.assertEqual(err["code"], "prefill_failed")
+            await asyncio.wait_for(self.native.conn2_closed.wait(), 2)   # 未採用の新接続は閉じられた
+        finally:
+            PacedNative.no_hello = False
+
+    async def test_end_during_restart_releases_new_connection(self):
+        PacedNative.no_hello = True
+        try:
+            port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0)
+            c = await self.ready_client(port)
+            await self.spk_frame_peaks(c, 2)
+            await c.send_json({"t": "interrupt"})
+            await asyncio.sleep(0.3)
+            await c.send_json({"t": "stop", "reason": "touch"})   # 再準備中に END
+            await asyncio.wait_for(self.native.conn2_closed.wait(), 3)
+        finally:
+            PacedNative.no_hello = False
 
     async def test_interrupt_silences_remaining_chunks_of_inflight_frame(self):
         # 送信途中のフレーム: 1チャンク目を送った直後（2〜4チャンク目の前）に interrupt が届く

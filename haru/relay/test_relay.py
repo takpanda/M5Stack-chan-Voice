@@ -673,45 +673,72 @@ class SpeechGuard(unittest.IsolatedAsyncioTestCase):
 
 
 class PacedNative(ChattyNative):
-    """実時間に近い間隔でフレームを出し続ける偽native（interrupt が送信途中に効くことの確認用）。"""
-    frames = 60                 # 旧応答（ユーザーが話しても続く）。ピーク約16380
-    answer_frames = 3           # 旧応答が終わった後、ユーザーの声が届いていれば出す新応答。ピーク約6550
+    """実時間に近い間隔でフレームを出す偽native（BEE-666）。1回目の接続は長い旧応答（ピーク約16380）を出し続ける。
+    interruptで作り直された2回目以降の接続は、restart_delay 秒後にHELLOを返し、その後に上りを受けたら新応答（ピーク約6550）を出す。"""
+    frames = 60
+    answer_frames = 3
     pace = 0.04
+    restart_delay = 0.3
     gap = None                  # (開始, 終了) フレーム番号: 旧応答の途中に入れる無音の間
 
+    def __init__(self, path):
+        super().__init__(path)
+        self.conns = 0
+        self.old_closed = asyncio.Event()
+        self.early_audio = 0    # 作り直し後の接続で、HELLO前に届いた上りチャンク数（0であるべき）
+        self.audio2 = 0
+
+    @staticmethod
+    def _silent(i):
+        return struct.pack("<If", i, 50.0) + bytes(3200 * 2 * 4)
+
     async def handle(self, r, w):
+        self.conns += 1
         n = R.Native(r, w)
         await n.send(R.N_ASSETS, b"{}")
         kind, payload = await n.read()
         self.started = json.loads(payload)
-        await n.send(R.N_HELLO, b"{}")
-        loud = 0
-        answered = False
+        if self.conns == 1:
+            await n.send(R.N_HELLO, b"{}")
+            try:
+                for i in range(self.frames):
+                    gap = self.gap and self.gap[0] <= i < self.gap[1]
+                    await n.send(R.N_FRAME, self._silent(i) if gap else self._frame(i))
+                    await asyncio.sleep(self.pace)
+                while True:   # 旧セッションは黙ったまま続く（上りは読み捨て）
+                    await n.send(R.N_FRAME, self._silent(self.frames))
+                    await asyncio.sleep(self.pace)
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                self.old_closed.set()
+                w.close()
+            return
+        hello_sent = False
 
         async def drain():
-            nonlocal loud
             while True:
                 kind, _ = await n.read()
-                loud += kind == R.N_AUDIO
+                if kind == R.N_AUDIO:
+                    if not hello_sent:
+                        self.early_audio += 1
+                    self.audio2 += 1
 
         reader = asyncio.ensure_future(drain())
         try:
-            i = 0
-            while i < self.frames or not answered:
-                if i < self.frames and self.gap and self.gap[0] <= i < self.gap[1]:
-                    await n.send(R.N_FRAME, struct.pack("<If", i, 50.0) + bytes(3200 * 2 * 4))
-                elif i < self.frames:
-                    await n.send(R.N_FRAME, self._frame(i))
-                elif loud >= 14 and i >= self.frames + 12:   # 旧応答が終わって約0.5秒の間（無音フレーム）を置いてから応答する
-                    for j in range(self.answer_frames):
-                        up = np.repeat((np.arange(3200) % 1000 / 1000.0 * 0.2).astype("<f4"), 2)   # 新しい応答は振幅を変えて旧応答と区別する
-                        await n.send(R.N_FRAME, struct.pack("<If", 100 + j, 50.0) + up.tobytes())
-                    answered = True
-                else:   # 実際のHaruと同様、黙っている間も無音フレームを出し続ける
-                    await n.send(R.N_FRAME, struct.pack("<If", i, 50.0) + bytes(3200 * 2 * 4))
-                i += 1
+            await asyncio.sleep(self.restart_delay)   # プリフィル
+            await n.send(R.N_HELLO, b"{}")
+            hello_sent = True
+            while self.audio2 < 5:
+                await n.send(R.N_FRAME, self._silent(0))
                 await asyncio.sleep(self.pace)
-            await reader
+            for j in range(self.answer_frames):
+                up = np.repeat((np.arange(3200) % 1000 / 1000.0 * 0.2).astype("<f4"), 2)
+                await n.send(R.N_FRAME, struct.pack("<If", 100 + j, 50.0) + up.tobytes())
+                await asyncio.sleep(self.pace)
+            while True:
+                await n.send(R.N_FRAME, self._silent(0))
+                await asyncio.sleep(self.pace)
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
@@ -740,63 +767,66 @@ class QuietNative(FakeNative):
 
 
 class Interrupt(SpeechGuard):
-    """BEE-666: 端末のタップ停止（interrupt）で、Haruの今の応答を打ち切り、ユーザーが話したら通常に戻る。"""
+    """BEE-666: 端末のタップ停止（interrupt）で、Haruの今の応答を打ち切る（nativeセッションを作り直す）。"""
 
-    async def test_interrupt_stops_playback_and_buffer(self):
-        port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0)   # 安全装置は無効（interrupt単独の効果）
-        c = await self.ready_client(port)
-        self.assertTrue(all(p > 0 for p in await self.spk_frame_peaks(c, 3)))   # 発話中
-        await c.send_json({"t": "interrupt"})
-        peaks = await self.spk_frame_peaks(c, 12)
-        self.assertEqual(peaks[3:], [0] * 9, peaks)   # 数フレーム（送信中・送信待ち）以内に無音になり、再開しない
+    def mic_feeder(self, c, n=300, loud_chunks=0):
+        loud = (np.sin(np.arange(R.CHUNK) / 5.0) * 8000).astype("<i2").tobytes()
 
-    async def only_new_answer(self, talk_chunks, gap=None):
-        """interrupt後、ユーザーが talk_chunks チャンク話す（以降は無音のマイク）。旧応答は再生されず、新応答だけが通ること。"""
-        PacedNative.frames, PacedNative.gap = 30, gap
+        async def feed():   # 実時間より少し速く流す（1秒無入力で resync されるため、常に流す）
+            for i in range(n):
+                await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * R.CHUNK, loud if i < loud_chunks else bytes(R.CHUNK * 2)))
+                await asyncio.sleep(0.03)
+        return asyncio.ensure_future(feed())
+
+    async def interrupt_and_collect(self, gap=None, loud_chunks=300, restart_delay=0.3):
+        PacedNative.gap, PacedNative.restart_delay = gap, restart_delay
         try:
-            port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0, resume_voice_ms=300)
+            port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0)
             c = await self.ready_client(port)
             await self.spk_frame_peaks(c, 2)
             await c.send_json({"t": "interrupt"})
-            loud = (np.sin(np.arange(R.CHUNK) / 5.0) * 8000).astype("<i2").tobytes()
-
-            async def talk():
-                for i in range(300):   # 実時間（33ms/チャンク）。talk_chunks 以降は無音
-                    await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * R.CHUNK, loud if i < talk_chunks else bytes(R.CHUNK * 2)))
-                    await asyncio.sleep(0.03)
-            t = asyncio.ensure_future(talk())
+            t = self.mic_feeder(c, loud_chunks=loud_chunks)
             try:
                 peaks = []
-                while len(peaks) < 120 and sum(1 for p in peaks if 5000 < p < 8000) < 3:
+                while len(peaks) < 150 and sum(1 for p in peaks if 5000 < p < 8000) < 3:
                     peaks += await self.spk_frame_peaks(c, 1)
             finally:
                 t.cancel()
-            after = peaks[6:]   # 送信中・送信待ちだった数フレームを除く
-            self.assertFalse(any(p > 10000 for p in after), after)             # 旧応答（約16380）は再生されない
-            self.assertGreaterEqual(sum(1 for p in after if 5000 < p < 8000), 3, after)   # 新応答（約6550）は通る
+            return peaks
         finally:
-            PacedNative.frames, PacedNative.gap = 60, None
+            PacedNative.gap, PacedNative.restart_delay = None, 0.3
 
-    async def test_interrupt_then_user_voice_gets_only_new_answer(self):
-        await self.only_new_answer(talk_chunks=300)   # 停止した旧応答は、ユーザーが話し続けても再生されない
+    async def test_interrupt_restarts_session_and_old_response_never_returns(self):
+        peaks = await self.interrupt_and_collect()
+        self.assertFalse(any(p > 10000 for p in peaks[3:]), peaks)                   # 旧応答（約16380）は二度と再生されない（先頭は送信中だった分）
+        self.assertGreaterEqual(sum(1 for p in peaks if 5000 < p < 8000), 3, peaks)   # 新セッションの応答（約6550）は通る
+        self.assertTrue(self.native.old_closed.is_set())                             # 旧セッションは閉じられた
+        self.assertEqual(self.native.conns, 2)
+        self.assertEqual(self.native.early_audio, 0)                                 # 作り直し中（HELLO前）の上りはnativeへ送らない
 
-    async def test_old_response_pause_does_not_revive_it(self):
-        await self.only_new_answer(talk_chunks=300, gap=(14, 17))   # 旧応答の途中の間（約0.4秒）の後も、旧応答は再生されない
+    async def test_long_pause_in_old_response_does_not_revive_it(self):
+        peaks = await self.interrupt_and_collect(gap=(14, 24))   # 旧応答の途中に約1.3秒の間
+        self.assertFalse(any(p > 10000 for p in peaks[3:]), peaks)
 
-    async def test_user_finishing_before_old_response_ends_still_gets_answer(self):
-        await self.only_new_answer(talk_chunks=14)   # 旧応答の継続中に約467msで話し終えても、新応答は再生される
+    async def test_new_session_answers_even_if_user_stopped_early(self):
+        peaks = await self.interrupt_and_collect(loud_chunks=14, restart_delay=0.2)   # 約467msで話し終えた後も、新セッションは上りを受けて応答する
+        self.assertGreaterEqual(sum(1 for p in peaks if 5000 < p < 8000), 3, peaks)
+
+    async def test_playback_silent_during_restart(self):
+        peaks = await self.interrupt_and_collect(restart_delay=1.0)
+        first_new = next(i for i, p in enumerate(peaks) if 5000 < p < 8000)
+        self.assertTrue(all(p == 0 for p in peaks[3:first_new]), peaks)   # プリフィル中は無音（旧応答も新応答も出ない）
 
     async def test_interrupt_silences_remaining_chunks_of_inflight_frame(self):
         # 送信途中のフレーム: 1チャンク目を送った直後（2〜4チャンク目の前）に interrupt が届く
         port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0)
-        orig, n_spk, hold = R.WebSocket.send, [0], asyncio.Event()
+        orig, n_spk = R.WebSocket.send, [0]
 
         async def slow_send(ws, payload):
             await orig(ws, payload)
             if isinstance(payload, bytes) and payload[0] == R.KIND_SPK:
                 n_spk[0] += 1
                 if n_spk[0] == 9:   # 3フレーム目の1チャンク目の直後で、中継の下り送信を止める
-                    hold.set()
                     await asyncio.sleep(0.4)
         R.WebSocket.send = slow_send
         try:
@@ -820,17 +850,13 @@ class Interrupt(SpeechGuard):
             c = await self.ready_client(port)
             await c.send_json({"t": "interrupt"})
             await c.send_json({"t": "interrupt"})
-
-            async def feed():   # 無音のマイクを流し続ける（1秒無入力で resync されるため）
-                for i in range(300):
-                    await c.send_bin(R.pack_audio(R.KIND_MIC, 0, i, i * R.CHUNK, bytes(R.CHUNK * 2)))
-                    await asyncio.sleep(0.03)
-            t = asyncio.ensure_future(feed())
+            t = self.mic_feeder(c)
             try:
                 peaks = await self.spk_frame_peaks(c, 25)
             finally:
                 t.cancel()
             self.assertTrue(all(p > 0 for p in peaks[18:]), peaks)   # 無発話時のタップの後に出た応答は有音で届く
+            self.assertEqual(self.native.conns if hasattr(self.native, "conns") else 1, 1)   # セッションは作り直さない
         finally:
             QuietNative.speak_after = 10**9
 

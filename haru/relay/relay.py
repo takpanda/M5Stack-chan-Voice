@@ -65,7 +65,7 @@ SPK_ACTIVE_PEAK = 200  # s16。ログの「発話中」判定用（プロトコ�
 # Haruの自発発話の安全装置（BEE-665）。ユーザーの声が無いままHaruが話した累積秒数がこの値に達したら、再生を無音に置き換える
 MAX_UNPROMPTED_SPEECH_S = 15.0   # 0 で無効
 INTERRUPT_GRACE_S = 0.5          # interrupt（タップ停止、BEE-666）を有効にする猶予: 直近この時間内に Haru が発話中だった（発話の合間・送信遅延を含む）
-INTERRUPT_QUIET_S = 1.0          # interrupt後、Haruの実出力がこの時間続けて無音になったら「停止した応答が終わった」とみなす（応答途中の短い間では再開しない）
+RESTART_RETRY_S = 20.0           # interrupt後のnative再接続: nativeが前のセッションを解放するまでの再試行の上限
 RESUME_VOICE_MS = 300            # 非発話中に声が連続してこの時間続いたら「ユーザーが話した」とみなし、カウントを戻して再生を再開
 # native.py のメッセージ種別
 N_AUDIO, N_START, N_PREPARE = 0x01, 0x02, 0x03
@@ -541,13 +541,61 @@ class Relay:
         sat_on = False
         state = {"spk_seq": 0, "spk_idx": 0, "spk_active": False, "mic_peak": 0, "frames": 0, "mic_chunks": 0,
                  "unprompted_s": 0.0, "muted_by_guard": False, "voice_run": 0, "cuts": 0,
-                 "last_active_t": None, "interrupts": 0, "interrupted": False, "raw_active": False,
-                 "raw_quiet_s": 0.0, "user_spoke": False}
+                 "last_active_t": None, "interrupts": 0, "restarting": False, "native": native}
+        restart_ev = asyncio.Event()   # interrupt（タップ停止）: 現在のHaruセッションを捨てて作り直す要求
         t_ready = time.perf_counter()
+
+        async def restart_native() -> None:
+            """interrupt（タップ停止、BEE-666）: nativeの応答を途中で止める手段が無いので、nativeセッションを作り直す。
+            旧セッションを閉じる→再接続→START→プリフィル完了（HELLO）まで待つ。この間、端末の上りは捨て、下りは出さない
+            （端末は無音で待つ）。旧セッションの応答は二度と届かない。会話の文脈は失われる。"""
+            restart_ev.clear()
+            state["native"].close()
+            deadline = time.perf_counter() + RESTART_RETRY_S
+            t0 = time.perf_counter()
+            while True:
+                try:
+                    new = await asyncio.wait_for(Native.connect(self.native_socket, self.send_timeout), 5)
+                    await new.send(N_START, json.dumps(request).encode())
+                    async def wait_hello() -> bool:
+                        while True:
+                            kind, payload = await new.read()
+                            if kind == N_HELLO:
+                                return True
+                            if kind == N_ERROR:   # 旧セッションの解放前（busy）など。再試行する
+                                log.warning("native restart: %s", json.loads(payload).get("message", ""))
+                                return False
+                    if await asyncio.wait_for(wait_hello(), self.prefill_timeout):
+                        break
+                    new.close()
+                except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError) as e:
+                    log.warning("native restart attempt failed: %r", e)
+                if time.perf_counter() > deadline:
+                    await ws.send(json.dumps({"t": "error", "code": "prefill_failed", "message": "native restart failed", "fatal": True}))
+                    raise WSClosed("native restart failed")
+                await asyncio.sleep(1.0)
+            state["native"] = new
+            state["unprompted_s"], state["muted_by_guard"], state["restarting"] = 0.0, False, False
+            state["last_active_t"] = None
+            log.info("interrupt: Haru session restarted (prefill %d ms)", int(1000 * (time.perf_counter() - t0)))
+            rec.event("native_restarted", state["spk_idx"], 0, 0.0, "")
 
         async def downlink() -> None:
             while True:
-                kind, payload = await native.read()
+                read_t = asyncio.ensure_future(state["native"].read())
+                ev_t = asyncio.ensure_future(restart_ev.wait())
+                try:
+                    await asyncio.wait({read_t, ev_t}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for t in (read_t, ev_t):
+                        if not t.done():
+                            t.cancel()
+                if restart_ev.is_set():
+                    if read_t.done() and not read_t.cancelled():
+                        read_t.exception()   # 破棄（旧セッションの出力）
+                    await restart_native()
+                    continue
+                kind, payload = read_t.result()
                 if kind == N_TEXT:
                     await ws.send(json.dumps({"t": "text", "text": payload.decode("utf-8", "replace")}, ensure_ascii=False))
                 elif kind == N_ERROR:
@@ -558,12 +606,9 @@ class Relay:
                     pcm = native_to_s16(payload[8:], self.output_gain)
                     pk = peak_s16(pcm)
                     active = pk >= SPK_ACTIVE_PEAK
-                    state["raw_active"] = active   # 無音置換前の、Haruが実際に出している音の有無（interrupt後の応答境界の判定用）
-                    state["raw_quiet_s"] = 0.0 if active else state["raw_quiet_s"] + len(pcm) / 2 / RATE
-                    try_release_interrupt(state["spk_idx"], pk)
                     if active and not state["muted_by_guard"]:
                         state["last_active_t"] = time.perf_counter()
-                    if state["muted_by_guard"]:
+                    if state["muted_by_guard"] or state["restarting"]:
                         pcm, pk, active = bytes(len(pcm)), 0, False   # 安全装置作動中: 拍（時間軸）は保ったまま無音を送る
                     elif active and self.max_unprompted_speech > 0:
                         state["unprompted_s"] += len(pcm) / 2 / RATE
@@ -578,7 +623,7 @@ class Relay:
                     rec.event("spk_frame", state["spk_idx"], pk, 0.0, f"frame={idx} step_ms={step_ms:.1f}")
                     chunks = split_frame(pcm)
                     for i, c in enumerate(chunks):
-                        if state["muted_by_guard"] and any(c):
+                        if (state["muted_by_guard"] or state["restarting"]) and any(c):
                             c, active = bytes(len(c)), False   # interrupt/安全装置が送信途中に作動: 残りのチャンクも無音にする（拍は保つ）
                         if canceller:
                             canceller.push_ref(c, state["spk_idx"])   # 端末へ送るのと同じサンプルidxで参照に積む
@@ -593,24 +638,17 @@ class Relay:
                     state["mic_peak"] = 0
 
         def interrupt() -> None:
-            """端末のタップ停止（BEE-666）。Haru の今の応答を打ち切る: 以降の下りを無音に置き換え、ユーザーが話すまで再開しない
-            （BEE-665 の安全装置と同じ仕組み）。Haru が話していない時（直近 INTERRUPT_GRACE_S 秒に発話なし）は何もしない。"""
+            """端末のタップ停止（BEE-666）。Haru が話している時（直近 INTERRUPT_GRACE_S 秒に発話あり）だけ、以降の下りを無音にし、
+            nativeセッションを作り直す要求を出す（restart_native）。話していない時・作り直し中は何もしない。"""
             lat = state["last_active_t"]
-            if state["muted_by_guard"] or lat is None or time.perf_counter() - lat > INTERRUPT_GRACE_S:
-                log.info("interrupt ignored (Haru is not speaking%s)", "; already muted" if state["muted_by_guard"] else "")
+            if state["restarting"] or lat is None or time.perf_counter() - lat > INTERRUPT_GRACE_S:
+                log.info("interrupt ignored (Haru is not speaking%s)", "; restarting" if state["restarting"] else "")
                 return
-            state["muted_by_guard"], state["spk_active"], state["interrupted"] = True, False, True
-            state["user_spoke"] = False
+            state["restarting"], state["spk_active"] = True, False
             state["interrupts"] += 1
-            log.info("INTERRUPT: device tap; muting Haru playback until the user speaks")
+            restart_ev.set()
+            log.info("INTERRUPT: device tap; muting Haru playback and restarting the Haru session")
             rec.event("interrupt", state["spk_idx"], 0, 0.0, "tap")
-
-        def try_release_interrupt(idx: int, pk: int) -> None:
-            """interrupt後の再開: タップ後にユーザーの発話が成立し、かつ停止した応答が終わった（Haruの実出力が INTERRUPT_QUIET_S 無音）とき。"""
-            if state["interrupted"] and state["user_spoke"] and state["raw_quiet_s"] >= INTERRUPT_QUIET_S:
-                log.info("interrupt released: user spoke and the stopped response ended (idx=%d)", idx)
-                rec.event("speech_guard_release", idx, pk)
-                state["unprompted_s"], state["muted_by_guard"], state["interrupted"], state["user_spoke"] = 0.0, False, False, False
 
         async def uplink() -> None:
             nonlocal voice_on, sat_on
@@ -661,7 +699,8 @@ class Relay:
                     if gap * 1000 // RATE > MAX_GAP_MS:
                         await self.resync(ws, f"mic gap {gap * 1000 // RATE}ms")
                         raise WSClosed("mic gap")
-                    await native.send(N_AUDIO, s16_to_native(bytes(gap * 2)))
+                    if not state["restarting"]:   # 作り直し中のnativeには送らない（上りは捨てる）
+                        await state["native"].send(N_AUDIO, s16_to_native(bytes(gap * 2)))
                     state["voice_run"] = 0   # 欠落をまたいだ声は「連続した発話」とみなさない
                     log.warning("mic gap %d samples filled with silence (flags=%d)", gap, flags)
                 expect_idx = (idx + n) & 0xFFFFFFFF
@@ -693,7 +732,8 @@ class Relay:
                     pcm_rec = {"mic": raw, "mic_aec": pcm}
                 else:
                     pcm_rec = {"mic": pcm}
-                await native.send(N_AUDIO, s16_to_native(pcm))   # ログ・記録は送信完了後
+                if not state["restarting"]:
+                    await state["native"].send(N_AUDIO, s16_to_native(pcm))   # ログ・記録は送信完了後
                 pk, clip = peak_s16(pcm), clip_pct(pcm)
                 state["mic_chunks"] += 1
                 state["mic_peak"] = max(state["mic_peak"], pk)
@@ -711,12 +751,7 @@ class Relay:
                 voice_on = voice
                 # 安全装置のリセット: Haruが黙っている間の声だけを「ユーザーの発話」とみなす（再生中の回り込みでは戻さない）
                 state["voice_run"] = state["voice_run"] + 1 if (loud and not state["spk_active"]) else 0
-                voiced = state["voice_run"] >= 1 and state["voice_run"] * CHUNK * 1000 / RATE >= self.resume_voice_ms
-                if state["interrupted"]:
-                    if voiced:
-                        state["user_spoke"] = True   # 発話が成立した事実を覚える（その後に黙っても、応答の終了を待って再開できる）
-                    try_release_interrupt(idx, pk)
-                elif voiced and (state["unprompted_s"] or state["muted_by_guard"]):
+                if state["voice_run"] >= 1 and state["voice_run"] * CHUNK * 1000 / RATE >= self.resume_voice_ms and (state["unprompted_s"] or state["muted_by_guard"]):
                     if state["muted_by_guard"]:
                         log.info("speech guard released: user voice detected (peak=%d idx=%d)", pk, idx)
                         rec.event("speech_guard_release", idx, pk)
@@ -732,6 +767,7 @@ class Relay:
         finally:
             for t in tasks:
                 t.cancel()
+            state["native"].close()
             rec.close()
             log.info("session end: %d frames out, %d mic chunks in, %.1fs, speech guard cuts %d, interrupts %d", state["frames"], state["mic_chunks"],
                      time.perf_counter() - t_ready, state["cuts"], state["interrupts"])

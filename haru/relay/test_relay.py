@@ -682,6 +682,7 @@ class PacedNative(ChattyNative):
     restart_delay = 0.3
     gap = None                  # (開始, 終了) フレーム番号: 旧応答の途中に入れる無音の間
     no_hello = False            # 作り直し後の接続でHELLOを返さない（プリフィルが終わらない native）
+    echo = False                # 作り直し後の接続は、上り4チャンクごとに1フレームを返す（出力を読まれないと詰まる native の再現）
 
     def __init__(self, path):
         super().__init__(path)
@@ -728,6 +729,9 @@ class PacedNative(ChattyNative):
                         self.early_audio += 1
                     self.audio2 += 1
                     self.audio2_peaks.append(float(np.abs(np.frombuffer(_, dtype="<f4")).max()))
+                    if self.echo and hello_sent and self.audio2 % 4 == 0:
+                        up = np.repeat((np.arange(3200) % 1000 / 1000.0 * 0.2).astype("<f4"), 2)
+                        await n.send(R.N_FRAME, struct.pack("<If", 200 + self.audio2, 50.0) + up.tobytes())
 
         reader = asyncio.ensure_future(drain())
         try:
@@ -737,6 +741,9 @@ class PacedNative(ChattyNative):
                 return
             await n.send(R.N_HELLO, b"{}")
             hello_sent = True
+            if self.echo:
+                await reader
+                return
             while self.audio2 < 5:
                 await n.send(R.N_FRAME, self._silent(0))
                 await asyncio.sleep(self.pace)
@@ -863,6 +870,71 @@ class Interrupt(SpeechGuard):
             self.assertGreater(ends, 10)
         finally:
             PacedNative.restart_delay = 0.3
+
+    async def test_held_mic_is_forwarded_while_new_native_output_is_read(self):
+        # 保持した上り（約2秒分）の転送中も、新nativeの出力を読み続ける。読まないと native が詰まり、中継の書き込みが進まず切断される
+        PacedNative.echo, PacedNative.restart_delay = True, 2.0
+        try:
+            port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0, send_timeout=1.0)
+            c = await self.ready_client(port)
+            await self.spk_frame_peaks(c, 2)
+            await c.send_json({"t": "interrupt"})
+            t = self.mic_feeder(c, loud_chunks=300)
+            try:
+                peaks, tot = [], 0
+                while tot < 14:
+                    got = await self.spk_frame_peaks(c, 1)
+                    peaks += got
+                    tot = sum(1 for p in peaks if 5000 < p < 8000)
+            finally:
+                t.cancel()
+            self.assertGreaterEqual(tot, 14, peaks)
+            voiced = [i for i, p in enumerate(self.native.audio2_peaks) if p > 0.05]
+            self.assertEqual(voiced, list(range(voiced[0], voiced[0] + len(voiced))))   # 発話順どおり・欠落なし
+        finally:
+            PacedNative.echo, PacedNative.restart_delay = False, 0.3
+
+    async def test_silence_frame_is_completed_before_switching_to_real_audio(self):
+        # 無音フレームの途中（2チャンク目の送信直後）に HELLO が届いても、フレームを最後まで送ってから切り替える
+        PacedNative.restart_delay = 0.2
+        port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0)
+        orig = R.WebSocket.send
+        st = {"armed": False, "ends": 0, "done": False}
+
+        async def slow_send(ws, payload):
+            await orig(ws, payload)
+            if st["armed"] and not st["done"] and isinstance(payload, bytes) and payload[0] == R.KIND_SPK:
+                if payload[1] & R.F_FRAME_END:
+                    st["ends"] += 1
+                elif st["ends"] >= 1 and not any(payload[8:]):   # 中継が送る無音フレームの途中のチャンク
+                    st["done"] = True
+                    await asyncio.sleep(0.5)   # この間に新nativeがHELLOを返す
+        R.WebSocket.send = slow_send
+        try:
+            c = await self.ready_client(port)
+            await self.spk_frame_peaks(c, 2)
+            st["armed"] = True
+            await c.send_json({"t": "interrupt"})
+            t = self.mic_feeder(c, loud_chunks=300)
+            msgs, new_seen = [], False
+            try:
+                while not new_seen:
+                    m = await c.recv()
+                    if isinstance(m, bytes) and m[0] == R.KIND_SPK:
+                        msgs.append(m)
+                        new_seen = 5000 < int(np.abs(np.frombuffer(m[8:], dtype="<i2")).max()) < 8000
+            finally:
+                t.cancel()
+        finally:
+            R.WebSocket.send = orig
+            PacedNative.restart_delay = 0.3
+        self.assertTrue(st["done"])
+        seqs = [struct.unpack("<H", m[2:4])[0] for m in msgs]
+        idxs = [struct.unpack("<I", m[4:8])[0] for m in msgs]
+        self.assertEqual(seqs, [(seqs[0] + i) & 0xFFFF for i in range(len(seqs))])     # seq が連続（重複なし）
+        self.assertEqual(idxs, [idxs[0] + R.CHUNK * i for i in range(len(idxs))])      # sample_idx が連続
+        ends = [i for i, m in enumerate(msgs) if m[1] & R.F_FRAME_END]
+        self.assertTrue(all(b - a == 4 for a, b in zip(ends, ends[1:])), ends)           # すべてのフレームが4チャンクで FRAME_END 終わり
 
     async def test_restart_prefill_timeout_releases_new_connection(self):
         PacedNative.no_hello = True

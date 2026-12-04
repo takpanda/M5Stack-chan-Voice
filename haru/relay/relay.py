@@ -67,6 +67,9 @@ MAX_UNPROMPTED_SPEECH_S = 15.0   # 0 で無効
 INTERRUPT_GRACE_S = 0.5          # interrupt（タップ停止、BEE-666）を有効にする猶予: 直近この時間内に Haru が発話中だった（発話の合間・送信遅延を含む）
 RESTART_RETRY_S = 20.0           # interrupt後のnative再接続: nativeが前のセッションを解放する（busy等の拒否が続く）間の再試行の上限。受理後のプリフィル待ちは prefill_timeout
 PACE_AHEAD_S = 0.2               # 作り直し直後の追い付き時、端末へ先送りする音声の上限（端末のバッファ上限 max_buf_ms=400ms を超えて古い音を捨てさせない）
+DOWN_QUEUE_S = 1.5               # nativeの出力を端末へ送る前に溜めておく上限（音声時間）。通常時に送出が出力より遅れ続けても、遅延とメモリを増やさない
+BURST_QUEUE_S = 12.0             # 作り直し直後（保持入力の一括転送中）の上限。10秒分の入力から生じる出力の先頭を落とさないため大きく取る
+BURST_END_S = 2.0                # 保持入力の転送完了後、この時間キューが空なら通常の上限に戻す
 MIC_HOLD_S = 10.0                # interrupt後の作り直し中に保持する上り音声の上限（古い方から捨てる）
 RESUME_VOICE_MS = 300            # 非発話中に声が連続してこの時間続いたら「ユーザーが話した」とみなし、カウントを戻して再生を再開
 # native.py のメッセージ種別
@@ -543,7 +546,7 @@ class Relay:
         sat_on = False
         state = {"spk_seq": 0, "spk_idx": 0, "spk_active": False, "mic_peak": 0, "frames": 0, "mic_chunks": 0,
                  "unprompted_s": 0.0, "muted_by_guard": False, "voice_run": 0, "cuts": 0,
-                 "last_active_t": None, "interrupts": 0, "restarting": False, "mute_old": False, "flush": None, "native": native, "gen": 0, "play_t": 0.0, "catchup": False,
+                 "last_active_t": None, "interrupts": 0, "restarting": False, "mute_old": False, "flush": None, "native": native, "gen": 0, "play_t": 0.0, "catchup": False, "burst": False, "flush_done_t": None, "q_drops": 0,
                  "mic_buf": collections.deque(maxlen=int(MIC_HOLD_S * RATE / CHUNK))}
         restart_ev = asyncio.Event()   # interrupt（タップ停止）: 現在のHaruセッションを捨てて作り直す要求
         t_ready = time.perf_counter()
@@ -581,6 +584,7 @@ class Relay:
             while state["mic_buf"]:
                 await new.send(N_AUDIO, state["mic_buf"].popleft())
             state["restarting"] = False
+            state["flush_done_t"] = time.perf_counter()
             log.info("interrupt: held mic audio delivered")
         async def restart_native() -> None:
             """interrupt（タップ停止、BEE-666）: nativeの応答を途中で止める手段が無いので、nativeセッションを作り直す。
@@ -639,11 +643,28 @@ class Relay:
                     keep.cancel()   # 失敗・キャンセル時（セッションは終わる）
                 await asyncio.gather(keep, return_exceptions=True)
             state["flush"] = asyncio.ensure_future(flush_held_mic(new))
-            state["catchup"] = True   # 保持入力の一括転送で、nativeが実時間より速く出力する。端末へは音声の時間軸に合わせて送る
+            # 保持入力の一括転送で、nativeが実時間より速く出力する。端末へは音声の時間軸に合わせて送る（以降セッション終了まで維持。
+            # 実時間の出力に対しては待ちが発生しないので害がなく、最初のフレームが遅れる場合でも制限が外れない）
+            state["catchup"], state["burst"], state["flush_done_t"] = True, True, None
             state["unprompted_s"], state["muted_by_guard"], state["mute_old"] = 0.0, False, False
             state["last_active_t"] = None
             log.info("interrupt: Haru session restarted (prefill %d ms)", int(1000 * (time.perf_counter() - t0)))
             rec.event("native_restarted", state["spk_idx"], 0, 0.0, "")
+
+        def enqueue_frame(payload: bytes) -> None:
+            """nativeの出力を送出キューへ。上限（音声時間）を超えたら古いフレームから捨てて最新に追従する（遅延とメモリの上限）。"""
+            now = time.perf_counter()
+            if state["burst"] and state["flush_done_t"] is not None and now - state["flush_done_t"] > BURST_END_S and frame_q.empty():
+                state["burst"] = False
+            limit = int((BURST_QUEUE_S if state["burst"] else DOWN_QUEUE_S) * RATE / FRAME_SAMPLES)
+            dropped = 0
+            while frame_q.qsize() >= limit:
+                frame_q.get_nowait()
+                dropped += 1
+            if dropped:
+                state["q_drops"] += dropped
+                log.warning("downlink queue overflow: dropped %d oldest frame(s) (device/send slower than Haru output)", dropped)
+            frame_q.put_nowait((state["gen"], payload))
 
         async def downlink() -> None:
             read_t = None
@@ -675,7 +696,7 @@ class Relay:
                         await ws.send(json.dumps({"t": "error", "code": "model_error", "message": json.loads(payload).get("message", ""), "fatal": True}))
                         raise WSClosed("native error")
                     elif kind == N_FRAME:
-                        frame_q.put_nowait((state["gen"], payload))
+                        enqueue_frame(payload)
             finally:
                 if read_t is not None:
                     read_t.cancel()
@@ -689,8 +710,6 @@ class Relay:
                     wait = state["play_t"] - time.perf_counter() - PACE_AHEAD_S
                     if wait > 0:
                         await asyncio.sleep(wait)
-                    elif time.perf_counter() >= state["play_t"] and frame_q.empty():
-                        state["catchup"] = False   # 実時間に追い付いた
                 async with send_lock:
                     if gen != state["gen"]:
                         continue   # interrupt前の世代のフレームは送らない

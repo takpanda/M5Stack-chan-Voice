@@ -683,6 +683,7 @@ class PacedNative(ChattyNative):
     gap = None                  # (開始, 終了) フレーム番号: 旧応答の途中に入れる無音の間
     no_hello = False            # 作り直し後の接続でHELLOを返さない（プリフィルが終わらない native）
     echo = False                # 作り直し後の接続は、上り4チャンクごとに1フレームを返す（出力を読まれないと詰まる native の再現）
+    first_delay = 0.0           # echo: HELLO後、最初のフレームを出すまでの待ち（その間の上りは溜め、以降は約50msごとに1フレーム）
 
     def __init__(self, path):
         super().__init__(path)
@@ -690,6 +691,7 @@ class PacedNative(ChattyNative):
         self.old_closed = asyncio.Event()
         self.early_audio = 0    # 作り直し後の接続で、HELLO前に届いた上りチャンク数（0であるべき）
         self.audio2 = 0
+        self.owed = 0
         self.audio2_peaks = []  # 作り直し後の接続が受けた上りチャンクのピーク（順序確認用）
         self.conn2_closed = asyncio.Event()
 
@@ -730,8 +732,7 @@ class PacedNative(ChattyNative):
                     self.audio2 += 1
                     self.audio2_peaks.append(float(np.abs(np.frombuffer(_, dtype="<f4")).max()))
                     if self.echo and hello_sent and self.audio2 % 4 == 0:
-                        up = np.repeat((np.arange(3200) % 1000 / 1000.0 * 0.2).astype("<f4"), 2)
-                        await n.send(R.N_FRAME, struct.pack("<If", 200 + self.audio2, 50.0) + up.tobytes())
+                        self.owed += 1
 
         reader = asyncio.ensure_future(drain())
         try:
@@ -742,7 +743,23 @@ class PacedNative(ChattyNative):
             await n.send(R.N_HELLO, b"{}")
             hello_sent = True
             if self.echo:
-                await reader
+                async def produce():
+                    await asyncio.sleep(self.first_delay)
+                    k = 0
+                    while True:
+                        if self.owed:
+                            self.owed -= 1
+                            k += 1
+                            up = np.repeat((np.arange(3200) % 1000 / 1000.0 * 0.2).astype("<f4"), 2)
+                            await n.send(R.N_FRAME, struct.pack("<If", 200 + k, 50.0) + up.tobytes())
+                            await asyncio.sleep(0.05)
+                        else:
+                            await asyncio.sleep(0.01)
+                prod = asyncio.ensure_future(produce())
+                try:
+                    await reader
+                finally:
+                    prod.cancel()
                 return
             while self.audio2 < 5:
                 await n.send(R.N_FRAME, self._silent(0))
@@ -938,7 +955,45 @@ class Interrupt(SpeechGuard):
 
     async def test_frames_after_restart_are_paced_to_playback_time(self):
         # 保持入力の一括転送で native が実時間より速く出力しても、端末へは音声の時間軸に合わせて送る（端末の上限400msを超えて先送りしない）
-        PacedNative.echo, PacedNative.restart_delay = True, 1.5
+        await self.paced_delivery(first_delay=0.0)
+
+    async def test_pacing_holds_when_first_frame_is_late(self):
+        # 最初のフレームが HELLO から遅れても（キューが一時的に空になっても）、その後の連続出力に対する送出ペースを維持する
+        await self.paced_delivery(first_delay=0.35)
+
+    async def test_downlink_queue_is_bounded_when_device_is_slow(self):
+        # 端末への送出が native の出力より継続して遅くても、キューは上限（1.5秒分）を超えない。超えたら古いフレームを捨てる
+        ChattyNative.frames = 60
+        orig = R.WebSocket.send
+
+        async def slow_send(ws, payload):
+            if isinstance(payload, bytes) and payload[0] == R.KIND_SPK:
+                await asyncio.sleep(0.1)   # 1フレーム(4チャンク)=0.4秒 > 音声時間0.133秒
+            await orig(ws, payload)
+        R.WebSocket.send = slow_send
+        try:
+            port = await self.boot(native_cls=ChattyNative, mode="mute", max_unprompted_speech=0)
+            c = await self.ready_client(port)
+            t = self.mic_feeder(c, n=1000)
+            got = 0
+            try:
+                with self.assertLogs("haru_relay", "WARNING") as cm:
+                    while True:
+                        try:
+                            m = await asyncio.wait_for(c.ws.recv(), 3)
+                        except (asyncio.TimeoutError, R.WSClosed):
+                            break
+                        got += isinstance(m, bytes) and bool(m[1] & R.F_FRAME_END)
+            finally:
+                t.cancel()
+        finally:
+            R.WebSocket.send = orig
+            ChattyNative.frames = 20
+        self.assertTrue(any("downlink queue overflow" in l for l in cm.output))
+        self.assertLess(got, 30)   # 60フレーム中、上限を超えた分は捨てられた（無制限に溜めて全部送ると60）
+
+    async def paced_delivery(self, first_delay):
+        PacedNative.echo, PacedNative.restart_delay, PacedNative.first_delay = True, 1.5, first_delay
         try:
             port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0, send_timeout=2.0)
             c = await self.ready_client(port)
@@ -960,7 +1015,7 @@ class Interrupt(SpeechGuard):
             finally:
                 t.cancel()
         finally:
-            PacedNative.echo, PacedNative.restart_delay = False, 0.3
+            PacedNative.echo, PacedNative.restart_delay, PacedNative.first_delay = False, 0.3, 0.0
         frame_s = R.FRAME_SAMPLES / R.RATE
         ahead = [(k + 1) * frame_s - (ts - stamps[0]) for k, ts in enumerate(stamps)]   # 端末のバッファに溜まる音声（概算、再生開始を最初のフレームとして）
         self.assertLess(max(ahead), 0.4, ahead)

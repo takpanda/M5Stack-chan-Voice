@@ -936,6 +936,85 @@ class Interrupt(SpeechGuard):
         ends = [i for i, m in enumerate(msgs) if m[1] & R.F_FRAME_END]
         self.assertTrue(all(b - a == 4 for a, b in zip(ends, ends[1:])), ends)           # すべてのフレームが4チャンクで FRAME_END 終わり
 
+    async def test_frames_after_restart_are_paced_to_playback_time(self):
+        # 保持入力の一括転送で native が実時間より速く出力しても、端末へは音声の時間軸に合わせて送る（端末の上限400msを超えて先送りしない）
+        PacedNative.echo, PacedNative.restart_delay = True, 1.5
+        try:
+            port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0, send_timeout=2.0)
+            c = await self.ready_client(port)
+            await self.spk_frame_peaks(c, 2)
+            await c.send_json({"t": "interrupt"})
+            t = self.mic_feeder(c, loud_chunks=300)
+            stamps, chunk_in_frame = [], 0   # 新応答フレームの最後のチャンクの到着時刻
+            try:
+                while len(stamps) < 14:
+                    m = await c.recv()
+                    if isinstance(m, bytes) and m[0] == R.KIND_SPK:
+                        pk = int(np.abs(np.frombuffer(m[8:], dtype="<i2")).max())
+                        if 5000 < pk < 8000 or (stamps and not m[1] & R.F_FRAME_END):
+                            chunk_in_frame += 1
+                        if m[1] & R.F_FRAME_END:
+                            if chunk_in_frame:
+                                stamps.append(time.monotonic())
+                            chunk_in_frame = 0
+            finally:
+                t.cancel()
+        finally:
+            PacedNative.echo, PacedNative.restart_delay = False, 0.3
+        frame_s = R.FRAME_SAMPLES / R.RATE
+        ahead = [(k + 1) * frame_s - (ts - stamps[0]) for k, ts in enumerate(stamps)]   # 端末のバッファに溜まる音声（概算、再生開始を最初のフレームとして）
+        self.assertLess(max(ahead), 0.4, ahead)
+
+    async def test_end_after_hello_before_switch_releases_new_connection(self):
+        # HELLO 受信後、無音フレームの完了待ちの間に END が来ても、新しい native 接続を閉じる
+        PacedNative.restart_delay = 0.2
+        port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0)
+        orig = R.WebSocket.send
+        st = {"armed": False, "ends": 0, "done": False}
+
+        async def slow_send(ws, payload):
+            await orig(ws, payload)
+            if st["armed"] and not st["done"] and isinstance(payload, bytes) and payload[0] == R.KIND_SPK:
+                if payload[1] & R.F_FRAME_END:
+                    st["ends"] += 1
+                elif st["ends"] >= 1 and not any(payload[8:]):
+                    st["done"] = True
+                    await asyncio.sleep(1.0)   # この間に HELLO が届き、続いて END が届く
+        R.WebSocket.send = slow_send
+        made, closed = [], set()
+        orig_connect, orig_close = R.Native.connect.__func__, R.Native.close
+
+        async def connect(cls, *a, **k):
+            n = await orig_connect(cls, *a, **k)
+            made.append(n)
+            return n
+
+        def close(self):
+            closed.add(id(self))
+            return orig_close(self)
+        R.Native.connect, R.Native.close = classmethod(connect), close
+        try:
+            c = await self.ready_client(port)
+            await self.spk_frame_peaks(c, 2)
+            st["armed"] = True
+            await c.send_json({"t": "interrupt"})
+            t = self.mic_feeder(c, loud_chunks=300)
+            try:
+                while not st["done"]:
+                    await c.recv()
+                await asyncio.sleep(0.5)   # HELLO 後
+                await c.send_json({"t": "stop", "reason": "touch"})
+                await asyncio.wait_for(self.native.conn2_closed.wait(), 3)
+                await asyncio.sleep(0.3)
+            finally:
+                t.cancel()
+        finally:
+            R.WebSocket.send = orig
+            R.Native.connect, R.Native.close = classmethod(orig_connect), orig_close
+            PacedNative.restart_delay = 0.3
+        self.assertEqual(len(made), 2)   # 最初の接続と、作り直しの新接続
+        self.assertTrue(all(id(n) in closed for n in made))   # 新しい native 接続は明示的に閉じられた（GC任せにしない）
+
     async def test_restart_prefill_timeout_releases_new_connection(self):
         PacedNative.no_hello = True
         try:

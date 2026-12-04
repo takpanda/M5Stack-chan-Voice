@@ -683,6 +683,7 @@ class PacedNative(ChattyNative):
     gap = None                  # (開始, 終了) フレーム番号: 旧応答の途中に入れる無音の間
     no_hello = False            # 作り直し後の接続でHELLOを返さない（プリフィルが終わらない native）
     echo = False                # 作り直し後の接続は、上り4チャンクごとに1フレームを返す（出力を読まれないと詰まる native の再現）
+    lockstep = False            # 作り直し後の接続は、上り4チャンクごとに1フレームを「送信し終えるまで」次の上りを読まない（入出力が互いを待つ native の再現）
     first_delay = 0.0           # echo: HELLO後、最初のフレームを出すまでの待ち（その間の上りは溜め、以降は約50msごとに1フレーム）
 
     def __init__(self, path):
@@ -742,6 +743,18 @@ class PacedNative(ChattyNative):
                 return
             await n.send(R.N_HELLO, b"{}")
             hello_sent = True
+            if self.lockstep:
+                reader.cancel()   # drain は使わない。入力は下で1チャンクずつ読む
+                await asyncio.gather(reader, return_exceptions=True)
+                while True:
+                    kind, data = await n.read()
+                    if kind != R.N_AUDIO:
+                        continue
+                    self.audio2 += 1
+                    self.audio2_peaks.append(float(np.abs(np.frombuffer(data, dtype="<f4")).max()))
+                    if self.audio2 % 4 == 0:
+                        up = np.repeat((np.arange(3200) % 1000 / 1000.0 * 0.2).astype("<f4"), 2)
+                        await n.send(R.N_FRAME, struct.pack("<If", 200 + self.audio2, 50.0) + up.tobytes())   # 出力が詰まると、次の入力を読めない
             if self.echo:
                 async def produce():
                     await asyncio.sleep(self.first_delay)
@@ -889,8 +902,9 @@ class Interrupt(SpeechGuard):
             PacedNative.restart_delay = 0.3
 
     async def test_held_mic_is_forwarded_while_new_native_output_is_read(self):
-        # 保持した上り（約2秒分）の転送中も、新nativeの出力を読み続ける。読まないと native が詰まり、中継の書き込みが進まず切断される
-        PacedNative.echo, PacedNative.restart_delay = True, 2.0
+        # 保持した上り（約4秒分、ソケットのバッファに収まらない量）の転送中も、新nativeの出力を読み続ける。読まないと native が詰まり、中継の書き込みが進まず切断される
+        # 入力4チャンクごとに出力1フレームを送信し終えるまで次の入力を読まない native なので、中継が出力を読まずに入力を送り続けると詰まる
+        PacedNative.lockstep, PacedNative.restart_delay = True, 4.0
         try:
             port = await self.boot(native_cls=PacedNative, mode="mute", max_unprompted_speech=0, send_timeout=1.0)
             c = await self.ready_client(port)
@@ -909,7 +923,7 @@ class Interrupt(SpeechGuard):
             voiced = [i for i, p in enumerate(self.native.audio2_peaks) if p > 0.05]
             self.assertEqual(voiced, list(range(voiced[0], voiced[0] + len(voiced))))   # 発話順どおり・欠落なし
         finally:
-            PacedNative.echo, PacedNative.restart_delay = False, 0.3
+            PacedNative.lockstep, PacedNative.restart_delay = False, 0.3
 
     async def test_silence_frame_is_completed_before_switching_to_real_audio(self):
         # 無音フレームの途中（2チャンク目の送信直後）に HELLO が届いても、フレームを最後まで送ってから切り替える
